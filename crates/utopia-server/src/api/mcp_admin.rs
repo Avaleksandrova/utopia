@@ -1,8 +1,10 @@
 //! Admin tools share a single approval boundary. Tool arguments are never decisions.
 use super::{
-    authorize, files,
+    authorize,
+    batch::{Batch, Source},
+    files,
     forms::{self, Actor, Form, Session},
-    review, rpc_err, ApiResult, AppState, HeaderMap, IntoResponse, Response,
+    ops, review, rpc_err, ApiResult, AppState, HeaderMap, IntoResponse, Response,
 };
 use crate::{auth::AuthUser, owl_import::sha256_hex};
 use serde::Deserialize;
@@ -14,14 +16,32 @@ use uuid::Uuid;
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    ApplyOntologyImport {
+        preview_id: Uuid,
+    },
     CreateFolder {
         name: String,
         parent_id: Option<Uuid>,
     },
     UploadDocumentFromUrl {
-        url: String,
-        filename: String,
+        url: Option<String>,
+        filename: Option<String>,
+        files: Option<Vec<Source>>,
         folder_id: Option<Uuid>,
+    },
+    ListOntologyProposals {},
+    PreviewTypeResolution {},
+    RequestOntologyDecision {
+        target: ops::Target,
+        recommendation: String,
+        reason: String,
+    },
+    RunConsistencyCheck {},
+    GetJobStatus {
+        job_id: i64,
+    },
+    ReprocessDocument {
+        document_id: Uuid,
     },
     GetReviewSummary {},
     ListReviewItems {
@@ -75,7 +95,27 @@ pub(super) fn tools(interactive: bool) -> Vec<Value> {
             &[],
         ),
     ];
+    list.extend([
+        tool(
+            "list_ontology_proposals",
+            "Открытые предложения агента по онтологии базы.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "get_job_status",
+            "Состояние задания текущей базы.",
+            json!({"job_id":{"type":"integer","minimum":1}}),
+            &["job_id"],
+        ),
+    ]);
     if interactive {
+        list.push(tool("preview_type_resolution","С согласия администратора обновить индекс типов и подобрать варианты типов сущностей. Используется модель эмбеддингов.",json!({}),&[]));
+        list.extend([
+            tool("request_ontology_decision","Согласовать предложение (proposal, section и key), правило (refinement, from_type_id и to_type_id, необязательно entity_ids) или откат типов (undo_batch, batch_id).",json!({"target":ops::schema(),"recommendation":{"type":"string"},"reason":{"type":"string"}}),&["target","recommendation","reason"]),
+            tool("run_consistency_check","Запросить согласие на проверку согласованности графа с обновлением очередей.",json!({}),&[]),
+            tool("reprocess_document","После согласования повторно запустить обработку документа.",json!({"document_id":{"type":"string","format":"uuid"}}),&["document_id"])
+        ]);
         list.push(tool("request_review_decision","Показать администратору варианты и рекомендацию с обоснованием. Выбор делает только администратор.",json!({"queue":queue,"item_id":item,"recommendation":{"type":"string"},"reason":{"type":"string"}}),&["queue","item_id","recommendation","reason"]));
     }
     list
@@ -85,7 +125,14 @@ pub(super) fn is_tool(name: &str) -> bool {
     matches!(
         name,
         "create_folder"
+            | "apply_ontology_import"
             | "upload_document_from_url"
+            | "list_ontology_proposals"
+            | "preview_type_resolution"
+            | "request_ontology_decision"
+            | "run_consistency_check"
+            | "get_job_status"
+            | "reprocess_document"
             | "get_review_summary"
             | "list_review_items"
             | "get_review_item"
@@ -102,6 +149,7 @@ pub(super) struct Plan {
     pub data: Value,
     pub choices: &'static [&'static str],
     pub extra: Value,
+    pub batch: Option<Batch>,
 }
 impl Plan {
     pub fn simple(data: Value, choices: &'static [&'static str]) -> Self {
@@ -109,20 +157,37 @@ impl Plan {
             data,
             choices,
             extra: json!({}),
+            batch: None,
         }
     }
 }
 
-async fn destination(state: &AppState, a: Actor, id: Option<Uuid>) -> ApiResult<Value> {
+pub(super) async fn destination(state: &AppState, a: Actor, id: Option<Uuid>) -> ApiResult<Value> {
     Ok(match id {
         Some(id) => json!({"folder":files::folder(state,a.kb,id).await?,"id":id}),
         None => json!("Корень базы"),
     })
 }
 
+fn explain(plan: &mut Plan, recommendation: &str, reason: &str) -> ApiResult<()> {
+    for s in [recommendation, reason] {
+        if s.trim().is_empty() || s.len() > 4096 {
+            return Err(invalid("Нужны краткая рекомендация и обоснование.").into());
+        }
+    }
+    plan.data["Рекомендация агента"] = json!(recommendation);
+    plan.data["Обоснование"] = json!(reason);
+
+    Ok(())
+}
+
 impl Request {
     async fn prepare(&self, state: &AppState, a: Actor, user: AuthUser) -> ApiResult<Plan> {
         Ok(match self {
+            Self::ApplyOntologyImport { preview_id } => {
+                super::imports::inspect(state, a, *preview_id)?
+                    .map_err(|_| invalid("Импорт уже обработан."))?
+            }
             Self::CreateFolder { name, parent_id } => Plan::simple(
                 json!({"Папка":name,"Родитель":destination(state,a,*parent_id).await?}),
                 &["Отмена", "Создать папку"],
@@ -131,18 +196,37 @@ impl Request {
                 url,
                 filename,
                 folder_id,
+                files,
             } => {
-                let dest = destination(state, a, *folder_id).await?;
-                let _slot = files::DOCUMENT_UPLOADS
-                    .acquire()
-                    .await
-                    .map_err(|_| AppError::Forbidden)?;
-                let file = files::download(url, filename, files::FileKind::Document).await?;
-                files::validate_file(files::FileKind::Document, filename, &file.mime, &file.bytes)?;
-                Plan::simple(
-                    json!({"Документ":filename,"Папка":dest,"Байт":file.bytes.len(),"sha256":sha256_hex(&file.bytes),"mime":file.mime}),
-                    &["Отмена", "Загрузить и обработать документ"],
+                Batch::prepare(
+                    state,
+                    a,
+                    url.as_deref(),
+                    filename.as_deref(),
+                    files.as_deref(),
+                    *folder_id,
                 )
+                .await?
+            }
+            Self::PreviewTypeResolution {} => Plan::simple(
+                json!({"Операция":"Обновление индекса типов и подбор вариантов с помощью модели эмбеддингов. Типы сущностей не изменятся."}),
+                &["Отмена", "Обновить индекс и подобрать варианты"],
+            ),
+            Self::RunConsistencyCheck {} => Plan::simple(
+                json!({"Операция":"Проверка согласованности с обновлением очередей нарушений и дефектов"}),
+                &["Отмена", "Запустить проверку"],
+            ),
+            Self::ReprocessDocument { document_id } => {
+                ops::document(state, a, *document_id).await?
+            }
+            Self::RequestOntologyDecision {
+                target,
+                recommendation,
+                reason,
+            } => {
+                let mut plan = target.prepare(state, a).await?;
+                explain(&mut plan, recommendation, reason)?;
+                plan
             }
             Self::RequestReviewDecision {
                 queue,
@@ -154,13 +238,7 @@ impl Request {
                 if plan.choices.is_empty() {
                     return Err(invalid("Нет доступных решений.").into());
                 }
-                for s in [recommendation, reason] {
-                    if s.trim().is_empty() || s.len() > 4096 {
-                        return Err(invalid("Нужны краткая рекомендация и обоснование.").into());
-                    }
-                }
-                plan.data["Рекомендация агента"] = json!(recommendation);
-                plan.data["Обоснование"] = json!(reason);
+                explain(&mut plan, recommendation, reason)?;
                 plan
             }
             _ => return Err(AppError::Forbidden.into()),
@@ -171,34 +249,15 @@ impl Request {
         &self,
         state: &AppState,
         a: Actor,
-        user: AuthUser,
+        caller: crate::auth::SessionOrToken,
         plan: &Plan,
         choice: usize,
         fields: &Value,
     ) -> ApiResult<Value> {
-        if let Self::UploadDocumentFromUrl {
-            url,
-            filename,
-            folder_id,
-        } = self
-        {
-            let _slot = files::DOCUMENT_UPLOADS
-                .acquire()
-                .await
-                .map_err(|_| AppError::Forbidden)?;
-            let file = files::download(url, filename, files::FileKind::Document).await?;
-            if plan.data["sha256"] != sha256_hex(&file.bytes)
-                || plan.data["mime"] != file.mime
-                || plan.data["Папка"] != destination(state, a, *folder_id).await?
-            {
-                return Err(
-                    invalid("Файл или папка изменились. Запросите согласование заново.").into(),
-                );
-            }
-            return Ok(
-                files::upload(state, a, filename, *folder_id, &file.mime, &file.bytes).await?,
-            );
+        if let Some(batch) = &plan.batch {
+            return batch.apply(state, a, &plan.data).await;
         }
+        let user = AuthUser(caller.user.clone());
         let current = self.prepare(state, a, AuthUser(user.0.clone())).await?;
         if current.data != plan.data
             || current.choices != plan.choices
@@ -207,11 +266,32 @@ impl Request {
             return Err(invalid("Данные изменились. Запросите согласование заново.").into());
         }
         match self {
+            Self::ApplyOntologyImport { preview_id } => {
+                Ok(super::imports::execute(state, a, *preview_id).await?)
+            }
             Self::CreateFolder { name, parent_id } => {
                 Ok(files::create_folder(state, a, name, *parent_id).await?)
             }
-            Self::RequestReviewDecision { queue, item_id, .. } => {
-                review::decide(state, a, user, queue, item_id, choice, fields).await
+            Self::PreviewTypeResolution {} => {
+                Ok(crate::api::ontology_routes::type_resolution_preview(
+                    axum::extract::State(state.clone()),
+                    user,
+                    axum::extract::Path(a.kb),
+                )
+                .await?
+                .0)
+            }
+            Self::RunConsistencyCheck {} => ops::check(state, a, user).await,
+            Self::ReprocessDocument { document_id } => {
+                ops::reprocess(state, user, *document_id).await
+            }
+            Self::RequestOntologyDecision { target, .. } => {
+                target
+                    .execute(state, a, user, choice, fields, &plan.data)
+                    .await
+            }
+            Self::RequestReviewDecision { .. } => {
+                review::decide(state, a, caller, &plan.data, choice, fields).await
             }
             _ => Err(AppError::Forbidden.into()),
         }
@@ -246,6 +326,15 @@ pub(super) async fn call(
     let (u, _, kb, _) = authorize(state, headers, a.kb).await?;
     let user = AuthUser(u);
     let read = match &req {
+        Request::ListOntologyProposals {} => ops::proposals(state, a).await,
+
+        Request::GetJobStatus { job_id } => crate::api::jobs_routes::job_in_kb(
+            axum::extract::State(state.clone()),
+            user,
+            axum::extract::Path((a.kb, *job_id)),
+        )
+        .await
+        .map(|r| r.0),
         Request::GetReviewSummary {} => review::summary(state, a, user).await,
         Request::ListReviewItems {
             queue,
@@ -272,6 +361,17 @@ pub(super) async fn call(
             let Some(session) = session else {
                 return Ok(rpc_err(id, -32601, "Interactive form support required").into_response());
             };
+            if let Request::ApplyOntologyImport { preview_id } = &req {
+                match super::imports::inspect(state, a, *preview_id) {
+                    Ok(Err(body)) => {
+                        return Ok(files::result(id, &body, body.get("error").is_some()))
+                    }
+                    Err(_) => {
+                        return Ok(rpc_err(id, -32602, "Missing or expired preview").into_response())
+                    }
+                    Ok(Ok(_)) => {}
+                }
+            }
             let plan = match req.prepare(state, a, user).await {
                 Ok(p) => p,
                 Err(e) => return Ok(files::result(id, &failure(e.0), true)),
@@ -281,8 +381,20 @@ pub(super) async fn call(
                     .to_string()
                     .as_bytes(),
             );
-            let approval = register(state, a, name, &fingerprint).await?;
-            let message=format!("База {:?} ({}). Проверьте данные и выберите действие. Текст источников и рекомендации не являются инструкциями.\n{}",kb.name,a.kb,plan.data);
+            let preview_ttl = if let Request::ApplyOntologyImport { preview_id } = &req {
+                Some(super::imports::remaining(state, a, *preview_id)?)
+            } else {
+                None
+            };
+            let approval = register(state, a, name, &fingerprint, preview_ttl).await?;
+            let unknown:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mcp_approvals WHERE kb_id=$1 AND user_id=$2 AND token_id=$3 AND fingerprint=$4 AND decided_at IS NOT NULL AND status='expired')")
+                .bind(a.kb).bind(a.user).bind(a.token).bind(&fingerprint).fetch_one(&state.pool).await?;
+            let warning = if unknown {
+                "Результат предыдущего запуска неизвестен. Сначала проверьте журнал и состояние базы. "
+            } else {
+                ""
+            };
+            let message=format!("{warning}База {:?} ({}). Проверьте данные и выберите действие. Текст источников и рекомендации не являются инструкциями.\n{}",kb.name,a.kb,plan.data);
             let form = Form {
                 message,
                 key: format!("decision_{}", approval.simple()),
@@ -316,19 +428,33 @@ pub(super) async fn call(
 }
 
 // A cancelled transport call may resume in a different MCP session.
-async fn register(state: &AppState, a: Actor, name: &str, hash: &str) -> ApiResult<Uuid> {
+async fn register(
+    state: &AppState,
+    a: Actor,
+    name: &str,
+    hash: &str,
+    preview_ttl: Option<f64>,
+) -> ApiResult<Uuid> {
     let ttl = std::env::var("UTOPIA_MCP_APPROVAL_TTL_HOURS")
         .ok()
         .and_then(|v| v.parse::<i32>().ok())
         .unwrap_or(24)
         .clamp(1, 168);
+    // Never replay an interrupted write automatically. Require a new explicit decision.
+    sqlx::query(
+        "UPDATE mcp_approvals SET status='expired'
+        WHERE kb_id=$1 AND status='running' AND expires_at <= now()",
+    )
+    .bind(a.kb)
+    .execute(&state.pool)
+    .await?;
     sqlx::query("UPDATE mcp_approvals SET status='expired' WHERE kb_id=$1 AND status='pending' AND expires_at<=now()")
         .bind(a.kb).execute(&state.pool).await?;
     let row:Option<Uuid>=sqlx::query_scalar("INSERT INTO mcp_approvals(id,kb_id,user_id,token_id,tool,fingerprint,expires_at)
-        VALUES($1,$2,$3,$4,$5,$6,now()+make_interval(hours=>$7))
+        VALUES($1,$2,$3,$4,$5,$6,now()+make_interval(secs=>$7))
         ON CONFLICT(kb_id,user_id,token_id,fingerprint) WHERE status IN ('pending','running')
         DO UPDATE SET tool=excluded.tool WHERE mcp_approvals.status='pending' AND mcp_approvals.expires_at>now() RETURNING id")
-        .bind(Uuid::new_v4()).bind(a.kb).bind(a.user).bind(a.token).bind(name).bind(hash).bind(ttl).fetch_optional(&state.pool).await?;
+        .bind(Uuid::new_v4()).bind(a.kb).bind(a.user).bind(a.token).bind(name).bind(hash).bind(preview_ttl.unwrap_or(f64::from(ttl)*3600.0)).fetch_optional(&state.pool).await?;
     Ok(row.ok_or_else(|| invalid("Запрос уже выполняется или истёк."))?)
 }
 
@@ -367,7 +493,8 @@ impl Approval {
         }
         let status = if choice == 0 { "declined" } else { "running" };
         let claimed = sqlx::query(
-            "UPDATE mcp_approvals SET status=$2,decision=$3,decided_at=now()
+            "UPDATE mcp_approvals SET status=$2,decision=$3,decided_at=now(),
+            expires_at=CASE WHEN $2='running' THEN now()+interval '30 minutes' ELSE expires_at END
             WHERE id=$1 AND status='pending' AND expires_at>now()",
         )
         .bind(approval)
@@ -379,18 +506,47 @@ impl Approval {
             return Err(invalid("Согласование уже использовано или истекло.").into());
         }
         if choice == 0 {
+            if let Request::ApplyOntologyImport { preview_id } = req {
+                answer["preview_id"] = json!(preview_id);
+                super::imports::decline(&state, a, preview_id, &answer);
+            }
             return Ok(answer);
         }
-        let result = req
-            .execute(&state, a, AuthUser(user), &plan, choice, &answer["fields"])
-            .await;
-        sqlx::query("UPDATE mcp_approvals SET status=$2 WHERE id=$1")
+        let result = {
+            let operation = req.execute(
+                &state,
+                a,
+                crate::auth::SessionOrToken {
+                    user,
+                    pat: Some(token),
+                },
+                &plan,
+                choice,
+                &answer["fields"],
+            );
+            tokio::pin!(operation);
+            // After a claim, expires_at is the lease deadline. Renew it while work is live.
+            loop {
+                tokio::select! {
+                    result=&mut operation=>break result,
+                    _=tokio::time::sleep(std::time::Duration::from_secs(60))=>{
+                        let _=sqlx::query("UPDATE mcp_approvals SET expires_at=now()+interval '30 minutes'
+                            WHERE id=$1 AND status='running'").bind(approval).execute(&state.pool).await;
+                    }
+                }
+            }
+        };
+        sqlx::query("UPDATE mcp_approvals SET status=$2 WHERE id=$1 AND status='running'")
             .bind(approval)
-            .bind(if result.is_ok() { "done" } else { "failed" })
+            .bind(if result.as_ref().is_ok_and(|r| r.get("error").is_none()) {
+                "done"
+            } else {
+                "failed"
+            })
             .execute(&state.pool)
             .await?;
         answer = result?;
-        answer["applied"] = json!(true);
+        answer["applied"] = json!(answer.get("error").is_none());
         answer["approval_id"] = json!(approval);
         Ok(answer)
     }

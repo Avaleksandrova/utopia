@@ -29,11 +29,39 @@ pub(super) const QUEUES: &[&str] = &[
 ];
 
 pub(super) async fn summary(state: &AppState, a: Actor, user: AuthUser) -> ApiResult<Value> {
-    Ok(json!(
+    let mut result = json!(
         routes::summary(State(state.clone()), user, Path(a.kb))
             .await?
             .0
-    ))
+    );
+    let mut counts = json!(utopia_store::review::counts(&state.pool, a.kb).await?);
+    let oldest = complete_alignment(state, a, &mut counts).await?;
+    result["waiting"]["alignment"]["count"] = counts["alignment"].clone();
+    if let Some(time) = oldest {
+        let old = &result["waiting"]["alignment"]["oldest_at"];
+        if old.is_null()
+            || serde_json::from_value::<chrono::DateTime<chrono::Utc>>(old.clone())
+                .is_ok_and(|v| v > time)
+        {
+            result["waiting"]["alignment"]["oldest_at"] = json!(time);
+        }
+    }
+    result["waiting"]["mappings"] = json!({"count":counts["mappings"]});
+    result["counts"] = counts;
+    Ok(result)
+}
+
+// The standard counters omit proposed implication rules from alignment.
+async fn complete_alignment(
+    state: &AppState,
+    a: Actor,
+    counts: &mut Value,
+) -> ApiResult<Option<chrono::DateTime<chrono::Utc>>> {
+    let (n,oldest):(i64,Option<chrono::DateTime<chrono::Utc>>)=sqlx::query_as(
+        "SELECT count(*),min(decided_at) FROM implication_rules WHERE kb_id=$1 AND status='proposed'")
+        .bind(a.kb).fetch_one(&state.pool).await?;
+    counts["alignment"] = json!(counts["alignment"].as_i64().unwrap_or_default() + n);
+    Ok(oldest)
 }
 
 pub(super) async fn history(
@@ -61,7 +89,9 @@ pub(super) async fn history(
     let approvals: Vec<Value> = sqlx::query_scalar(
         "SELECT jsonb_build_object('id',id,'tool',tool,'user_id',user_id,'created_at',created_at,
         'expires_at',expires_at,'decided_at',decided_at,'decision',decision,'status',
-        CASE WHEN status='pending' AND expires_at<=now() THEN 'expired' ELSE status END)
+        CASE WHEN status='pending' AND expires_at<=now() THEN 'expired'
+        WHEN status='running' AND expires_at<=now() THEN 'unknown'
+        WHEN status='expired' AND decided_at IS NOT NULL THEN 'unknown' ELSE status END)
         FROM mcp_approvals WHERE kb_id=$1 ORDER BY created_at DESC,id DESC LIMIT $2 OFFSET $3",
     )
     .bind(a.kb)
@@ -101,6 +131,7 @@ pub(super) async fn list(
     )
     .await?
     .0;
+    complete_alignment(state, a, &mut result["counts"]).await?;
     if let Some(rows) = result["items"].as_array_mut() {
         for row in rows {
             row["item_id"] = key(row).clone()
@@ -175,11 +206,59 @@ pub(super) async fn item(
                 "Завершить действие факта в указанную дату",
             ]
         }
+        "mappings" | "errata" => &["Отложить", "Подтвердить", "Отклонить"],
+        "alignment" => match row["kind"].as_str() {
+            Some("rule") => &["Отложить", "Принять правило", "Отклонить правило"],
+            Some("kind_word") => {
+                extra = json!({"class":{"type":"string","title":"Ключ типа из онтологии"}});
+                &["Отложить", "Назначить указанный тип", "Оставить без типа"]
+            }
+            Some("phrase") => {
+                extra = json!({"property":{"type":"string","title":"Ключ свойства из онтологии"},
+                "direction":{"type":"string","title":"Направление","enum":["forward","reverse"]},
+                "marks":{"type":"string","title":"Только для состояния, какую границу обозначает момент","enum":["start","end","none"]}});
+                &["Отложить", "Привязать к свойству", "Оставить без привязки"]
+            }
+            _ => &[],
+        },
+        "defects" => &[
+            "Отложить",
+            "Отметить как исправленное",
+            "Принять исключение",
+        ],
+        "violations" => {
+            extra = json!({"fact_id":{"type":"string","title":"ID отзываемого факта из карточки"}});
+            if row["kind"] == "derived_contradiction" {
+                extra["date"] = json!({"type":"string","title":"Дата завершения левого факта"});
+                &[
+                    "Отложить",
+                    "Принять исключение",
+                    "Отметить аксиому как ослабленную",
+                    "Отозвать указанный факт",
+                    "Завершить левый факт в указанную дату",
+                ]
+            } else {
+                &[
+                    "Отложить",
+                    "Принять исключение",
+                    "Отметить аксиому как ослабленную",
+                    "Отозвать указанный факт",
+                ]
+            }
+        }
+        "merges" if row["reverted_at"].is_null() => &["Отложить", "Отменить объединение"],
+        "agent" => match (row["status"].as_str(), row["action"].as_str()) {
+            (Some("proposed"), _) => &["Отложить", "Объединить", "Оставить раздельно"],
+            (Some("applied"), Some("merge")) => &["Отложить", "Отменить объединение"],
+            (Some("applied"), Some("keep")) => &["Отложить", "Объединить"],
+            _ => &[],
+        },
         _ => &[],
     };
     let ids: Vec<Uuid> = match queue {
         "conflicts" => vec![&row["old_fact_id"], &row["new_fact_id"]],
         "unconfirmed" | "lowconf" => vec![&row["id"]],
+        "violations" => vec![&row["left_fact"], &row["right_fact"]],
         _ => vec![],
     }
     .into_iter()
@@ -204,6 +283,7 @@ pub(super) async fn item(
         data: json!({"queue":queue,"item":row,"evidence":evidence}),
         choices,
         extra,
+        batch: None,
     })
 }
 
@@ -223,13 +303,36 @@ fn date(fields: &Value) -> ApiResult<(chrono::DateTime<chrono::Utc>, String)> {
 pub(super) async fn decide(
     state: &AppState,
     a: Actor,
-    user: AuthUser,
-    queue: &str,
-    id: &str,
+    caller: crate::auth::SessionOrToken,
+    row: &Value,
     c: usize,
     fields: &Value,
 ) -> ApiResult<Value> {
+    let queue = row["queue"].as_str().ok_or(AppError::NotFound)?;
+    let row = &row["item"];
+    let id = key(row).as_str().ok_or(AppError::NotFound)?;
+    let required = |name: &str| {
+        text(fields, name)
+            .map(String::from)
+            .ok_or_else(|| invalid("Заполните необходимые поля для выбранного действия."))
+    };
     let state = State(state.clone());
+    if queue == "alignment" && row["kind"] == "kind_word" {
+        let class = if c == 1 {
+            Some(required("class")?)
+        } else {
+            None
+        };
+        return Ok(routes::decide_alignment_kind_word(
+            state,
+            caller,
+            Path((a.kb, id.to_string())),
+            Json(routes::DecideAlignmentKindWordReq { class }),
+        )
+        .await?
+        .0);
+    }
+    let user = AuthUser(caller.user);
     let path = Path((a.kb, id.parse::<Uuid>().map_err(|_| AppError::NotFound)?));
     let out = match queue {
         "conflicts" => {
@@ -299,6 +402,127 @@ pub(super) async fn decide(
             }
             _ => return Err(AppError::Forbidden.into()),
         },
+        "mappings" => {
+            routes::decide_mapping(
+                state,
+                user,
+                path,
+                Json(routes::DecideMappingReq {
+                    status: if c == 1 { "confirmed" } else { "rejected" }.into(),
+                }),
+            )
+            .await?
+        }
+        "errata" => {
+            routes::decide_errata(
+                state,
+                user,
+                path,
+                Json(routes::DecideErrataReq { approve: c == 1 }),
+            )
+            .await?
+        }
+        "alignment" if row["kind"] == "rule" => {
+            routes::decide_alignment_rule(
+                state,
+                user,
+                path,
+                Json(routes::DecideAlignmentRuleReq { approve: c == 1 }),
+            )
+            .await?
+            .1
+        }
+        "alignment" if row["kind"] == "phrase" => {
+            let (property, direction, marks) = if c == 1 {
+                (
+                    Some(required("property")?),
+                    Some(required("direction")?),
+                    text(fields, "marks").map(String::from),
+                )
+            } else {
+                (None, None, None)
+            };
+            routes::decide_alignment_phrase(
+                state,
+                user,
+                path,
+                Json(routes::DecideAlignmentPhraseReq {
+                    property,
+                    direction,
+                    marks,
+                }),
+            )
+            .await?
+            .1
+        }
+        "violations" => {
+            let fact_id = if c == 3 {
+                Some(
+                    required("fact_id")?
+                        .parse()
+                        .map_err(|_| invalid("Некорректный ID факта."))?,
+                )
+            } else {
+                None
+            };
+            let (close_at, close_at_precision) = if c == 4 {
+                Some(date(fields)?).unzip()
+            } else {
+                (None, None)
+            };
+            let resolution = [
+                "",
+                "accepted",
+                "axiom_relaxed",
+                "fact_retracted",
+                "fact_closed",
+            ][c]
+                .into();
+            routes::decide_violation(
+                state,
+                user,
+                path,
+                Json(routes::DecideViolationReq {
+                    resolution,
+                    fact_id,
+                    close_at,
+                    close_at_precision,
+                }),
+            )
+            .await?
+        }
+        "defects" => {
+            routes::decide_defect(
+                state,
+                user,
+                path,
+                Json(routes::DecideDefectReq {
+                    resolution: if c == 1 { "fixed" } else { "accepted" }.into(),
+                }),
+            )
+            .await?
+        }
+        "merges" => routes::revert_merge(state, user, path).await?,
+        "agent" => {
+            let action = if row["status"] == "applied" && row["action"] == "merge" {
+                "revert"
+            } else if c == 1 {
+                "merge"
+            } else {
+                "keep"
+            }
+            .into();
+            routes::agent_answer(
+                state,
+                user,
+                path,
+                Json(routes::AgentAnswerBody {
+                    action,
+                    rationale: None,
+                }),
+            )
+            .await?
+        }
         _ => return Err(AppError::Forbidden.into()),
     };
     Ok(out.0)

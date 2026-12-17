@@ -1,15 +1,11 @@
 //! Administrative tools scoped to one knowledge base.
-use super::{
-    forms::{Actor, Session},
-    imports, ok, rpc_err, ApiResult, AppState, HeaderMap, IntoResponse, Response,
-};
+use super::{forms::Actor, imports, ok, rpc_err, ApiResult, AppState, IntoResponse, Response};
 use crate::{
     api::{documents_routes, ontology_routes, MAX_UPLOAD_BYTES},
     http_fetch::{self, FetchError, Limits},
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::Arc;
 use utopia_core::{models::Document, AppError, AppResult};
 use utopia_store::{documents, ontology, sources};
 use uuid::Uuid;
@@ -30,7 +26,7 @@ pub(super) fn tools(interactive: bool) -> Vec<Value> {
     let url = json!({"type":"string","format":"uri","description":"Прямая HTTPS-ссылка на файл с разрешённого сервера."});
     let filename = json!({"type":"string","description":"Исходное имя с расширением, без пути."});
     let upload_description = format!(
-        "После согласования загрузить по HTTPS один файл библиотеки (до {} МиБ), включая PDF, офисные документы, текст, таблицы, изображения и аудио. Без folder_id документ попадёт в корень. Запускает штатную обработку. При повторе вернёт существующий документ.",
+        "После согласования загрузить по HTTPS один файл (url и filename) или массив files из 1–10 файлов (до {} МиБ суммарно), включая PDF, офисные документы, текст, таблицы, изображения и аудио. Без folder_id документ попадёт в корень. Запускает штатную обработку. При повторе вернёт существующий документ.",
         MAX_UPLOAD_BYTES / (1024 * 1024)
     );
     let mut list = vec![
@@ -72,19 +68,18 @@ pub(super) fn tools(interactive: bool) -> Vec<Value> {
         )
     ];
     if interactive {
-        list.extend([        tool(
+        list.push(tool(
             "create_folder",
             "После согласования создать папку или вернуть уже существующую. Для подпапки передайте parent_id.",
             json!({"name": {"type": "string"}, "parent_id": uuid}),
             &["name"]
-        ),
-        tool(
+        ));
+        list.push(tool(
             "upload_document_from_url",
             &upload_description,
-            json!({"url": url, "filename": filename, "folder_id": uuid}),
-            &["url", "filename"]
-        ),
-]);
+            json!({"url": url, "filename": filename, "folder_id": uuid,"files":{"type":"array","minItems":1,"maxItems":10,"items":{"type":"object","properties":{"url":url,"filename":filename},"required":["url","filename"],"additionalProperties":false}}}),
+            &[]
+        ));
         list.push(tool(
             APPLY,
             "Показать пользователю форму согласования подготовленного импорта. Применить один раз только после явного выбора пользователя.",
@@ -113,9 +108,6 @@ enum Request {
         url: String,
         filename: String,
     },
-    ApplyOntologyImport {
-        preview_id: Uuid,
-    },
     GetOntologyImportHistory {},
 }
 
@@ -137,8 +129,6 @@ pub(super) fn is_tool(name: &str) -> bool {
 pub(super) async fn call(
     state: &AppState,
     actor: Actor,
-    session: Option<Arc<Session>>,
-    headers: &HeaderMap,
     id: Option<Value>,
     name: &str,
     args: Value,
@@ -159,12 +149,6 @@ pub(super) async fn call(
         json!({"tool":name}),
     )
     .await;
-    if let Request::ApplyOntologyImport { preview_id } = request {
-        let Some(session) = session else {
-            return Ok(rpc_err(id, -32601, "Interactive form support required").into_response());
-        };
-        return imports::confirm(state, actor, session, headers, id, preview_id);
-    }
     let response = run(state, actor, request).await;
     let failed = response.is_err();
     let body = match response {
@@ -264,7 +248,6 @@ async fn run(state: &AppState, actor: Actor, request: Request) -> AppResult<Valu
             validate_file(FileKind::Ontology, &filename, &file.mime, &file.bytes)?;
             imports::preview(state, actor, filename, file.bytes).await
         }
-        Request::ApplyOntologyImport { .. } => Err(AppError::Forbidden),
     }
 }
 

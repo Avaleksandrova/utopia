@@ -3975,7 +3975,95 @@ async fn admin_file_tools_are_scoped_and_import_once_after_replay() -> anyhow::R
     h.insert("mcp-session-id", start.headers()["mcp-session-id"].clone());
     let tools = body(post(&f, &h, list).await).await?;
     let tools = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 27);
+    assert_eq!(tools.len(), 33);
+    for queue in review::QUEUES {
+        let response =
+            body(post(&f, &h, call("list_review_items", json!({"queue":queue}))).await).await?;
+        assert_eq!(
+            response["result"]["structuredContent"]["queue"], *queue,
+            "{response}"
+        );
+    }
+    let summary = body(post(&f, &h, call("get_review_summary", json!({}))).await).await?;
+    assert!(
+        summary["result"]["structuredContent"]["counts"]["mappings"].is_number(),
+        "{summary}"
+    );
+    let from: Uuid = sqlx::query_scalar("SELECT type_id FROM entities WHERE id=$1")
+        .bind(f.subject)
+        .fetch_one(pool)
+        .await?;
+    let to = Uuid::now_v7();
+    sqlx::query("INSERT INTO entity_types(id,kb_id,key,label) VALUES($1,$2,'company','Company')")
+        .bind(to)
+        .bind(f.kb)
+        .execute(pool)
+        .await?;
+    let decide_type = |target: Value| {
+        call(
+            "request_ontology_decision",
+            json!({"target":target,"recommendation":"Test","reason":"Test"}),
+        )
+    };
+    let refinement = decide_type(
+        json!({"kind":"refinement","from_type_id":from,"to_type_id":to,"entity_ids":[f.object]}),
+    );
+    let changed = choose(&f, &h, refinement, 1).await?;
+    let batch = &changed["result"]["structuredContent"]["batch"];
+    assert!(batch.is_string(), "{changed}");
+    let undone = choose(
+        &f,
+        &h,
+        decide_type(json!({"kind":"undo_batch","batch_id":batch})),
+        1,
+    )
+    .await?;
+    assert_eq!(
+        undone["result"]["structuredContent"]["reverted"], 1,
+        "{undone}"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, Uuid>("SELECT type_id FROM entities WHERE id=$1")
+            .bind(f.object)
+            .fetch_one(pool)
+            .await?,
+        from
+    );
+    let check = call("run_consistency_check", json!({}));
+    let refused = choose(&f, &h, check, 0).await?;
+    assert_eq!(refused["result"]["structuredContent"]["applied"], false);
+    let expired = call("create_folder", json!({"name":"Expired"}));
+    let mut stream = post(&f, &h, expired).await.into_body().into_data_stream();
+    let form = event(&stream.next().await.unwrap()?);
+    let schema = &form["params"]["requestedSchema"];
+    let key = schema["required"][0].as_str().unwrap();
+    sqlx::query("UPDATE mcp_approvals SET expires_at=now() WHERE kb_id=$1 AND status='pending'")
+        .bind(f.kb)
+        .execute(pool)
+        .await?;
+    let reply = json!({"jsonrpc":"2.0","id":form["id"],"result":{"action":"accept","content":{(key):schema["properties"][key]["enum"][1]}}});
+    assert_eq!(post(&f, &h, reply).await.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        event(&stream.next().await.unwrap()?)["result"]["isError"],
+        true
+    );
+    let history = body(post(&f, &h, call("get_review_history", json!({}))).await).await?;
+    assert_eq!(
+        history["result"]["structuredContent"]["approvals"][0]["status"], "expired",
+        "{history}"
+    );
+    sqlx::query("UPDATE mcp_approvals SET status='running',decided_at=now() WHERE kb_id=$1 AND status='pending'")
+        .bind(f.kb).execute(pool).await?;
+    let interrupted = body(post(&f, &h, call("get_review_history", json!({}))).await).await?;
+    assert_eq!(
+        interrupted["result"]["structuredContent"]["approvals"][0]["status"],
+        "unknown"
+    );
+    let other_doc = call("reprocess_document", json!({"document_id":Uuid::now_v7()}));
+    assert_eq!(
+        body(post(&f, &h, other_doc).await).await?["result"]["isError"],
+        true
+    );
     assert_eq!(
         tools
             .iter()
@@ -4156,6 +4244,12 @@ async fn admin_file_tools_are_scoped_and_import_once_after_replay() -> anyhow::R
             .len(),
         1
     );
+    // Drop this fixture's KB before its users. Retype records reference the approving actor.
+    sqlx::query("DELETE FROM knowledge_bases WHERE id=$1 AND workspace_id=$2")
+        .bind(f.kb)
+        .bind(f.ws)
+        .execute(pool)
+        .await?;
     f.clean().await
 }
 

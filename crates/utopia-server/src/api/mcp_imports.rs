@@ -1,8 +1,8 @@
-//! Apply a cached ontology preview in the same server process.
+//! Parse once and apply the exact preview through the shared approval boundary.
 use super::{
-    files::result,
-    forms::{self, Actor, Form, Session},
-    rpc_err, ApiResult, AppState, HeaderMap, IntoResponse, Response,
+    admin::{invalid, Plan},
+    forms::Actor,
+    AppState,
 };
 use crate::{api::ontology_routes, owl_import};
 use serde_json::{json, Value};
@@ -156,71 +156,48 @@ pub(super) async fn preview(
     )
 }
 
-pub(super) fn confirm(
-    state: &AppState,
-    actor: Actor,
-    session: Arc<Session>,
-    headers: &HeaderMap,
-    id: Option<Value>,
-    preview_id: Uuid,
-) -> ApiResult<Response> {
-    let message = {
-        let mut entries = state.mcp_imports.previews.lock().unwrap();
-        ImportCache::prune(&mut entries);
-        let Some(p) = entries.get(&preview_id).filter(|p| p.actor == actor) else {
-            return Ok(rpc_err(
-                id,
-                -32602,
-                "Missing or expired preview. Request a new preview.",
-            )
-            .into_response());
-        };
-        match &p.stage {
-            Stage::Finished(body) => return Ok(result(id, body, body.get("error").is_some())),
-            Stage::Applying => {
-                return Ok(result(
-                    id,
-                    &json!({"status":"applying","preview_id":preview_id}),
-                    false,
-                ))
-            }
-            Stage::Ready(_) => p.message.clone(),
-        }
-    };
-    let form = Form {
-        message,
-        key: format!("import_{}", preview_id.simple()),
-        extra: Value::Null,
-        choices: &CHOICES,
-    };
-    let state = state.clone();
-    forms::ask(session, headers, id, form, move |mut answer| async move {
-        answer["preview_id"] = json!(preview_id);
-        if answer["action"] != "accept" || answer["choice"] != CHOICES[1] {
-            let mut entries = state.mcp_imports.previews.lock().unwrap();
-            ImportCache::prune(&mut entries);
-            let Some(entry) = entries.get_mut(&preview_id).filter(|p| p.actor == actor) else {
-                return json!({"error":"Просмотр истёк. Проверьте историю."});
-            };
-            match &entry.stage {
-                Stage::Finished(body) => return body.clone(),
-                Stage::Applying => return json!({"status":"applying","preview_id":preview_id}),
-                Stage::Ready(_) => {}
-            }
-            // A client may cancel while waiting for the user and retry later.
-            if answer["action"] == "decline" || answer["choice"] == CHOICES[0] {
-                entry.stage = Stage::Finished(answer.clone());
-            }
-            return answer;
-        }
-        let Some(file) = state.mcp_imports.claim(actor, preview_id) else {
-            return json!({"error":"Просмотр недоступен или импорт уже выполняется. Проверьте историю."});
-        };
-        // Finish the accepted import even if the client disconnects.
-        tokio::spawn(apply(state, actor, preview_id, file))
-            .await
-            .unwrap_or_else(|_| interrupted())
+pub(super) fn remaining(state: &AppState, a: Actor, id: Uuid) -> AppResult<f64> {
+    let entries = state.mcp_imports.previews.lock().unwrap();
+    let preview = entries
+        .get(&id)
+        .filter(|p| p.actor == a)
+        .ok_or(AppError::NotFound)?;
+    Ok(TTL.saturating_sub(preview.created.elapsed()).as_secs_f64())
+}
+
+pub(super) fn inspect(state: &AppState, a: Actor, id: Uuid) -> AppResult<Result<Plan, Value>> {
+    let mut entries = state.mcp_imports.previews.lock().unwrap();
+    ImportCache::prune(&mut entries);
+    let entry = entries
+        .get(&id)
+        .filter(|p| p.actor == a)
+        .ok_or_else(|| invalid("Просмотр недоступен или истёк. Подготовьте новый просмотр."))?;
+    Ok(match &entry.stage {
+        Stage::Finished(body) => Err(body.clone()),
+        Stage::Applying => Err(json!({"status":"applying","preview_id":id})),
+        Stage::Ready(_) => Ok(Plan::simple(
+            json!({"preview_id":id,"Импорт":entry.message}),
+            &CHOICES,
+        )),
     })
+}
+
+pub(super) fn decline(state: &AppState, a: Actor, id: Uuid, answer: &Value) {
+    let mut entries = state.mcp_imports.previews.lock().unwrap();
+    if let Some(entry) = entries
+        .get_mut(&id)
+        .filter(|p| p.actor == a && matches!(p.stage, Stage::Ready(_)))
+    {
+        entry.stage = Stage::Finished(answer.clone());
+    }
+}
+
+pub(super) async fn execute(state: &AppState, a: Actor, id: Uuid) -> AppResult<Value> {
+    let file = state
+        .mcp_imports
+        .claim(a, id)
+        .ok_or_else(|| invalid("Просмотр недоступен или импорт уже выполняется."))?;
+    Ok(apply(state.clone(), a, id, file).await)
 }
 
 fn interrupted() -> Value {

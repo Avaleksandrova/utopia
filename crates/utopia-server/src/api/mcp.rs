@@ -17,12 +17,16 @@
 
 #[path = "mcp_admin.rs"]
 mod admin;
+#[path = "mcp_batch.rs"]
+mod batch;
 #[path = "mcp_files.rs"]
 mod files;
 #[path = "mcp_forms.rs"]
 mod forms;
 #[path = "mcp_imports.rs"]
 mod imports;
+#[path = "mcp_operations.rs"]
+mod ops;
 #[path = "mcp_review.rs"]
 mod review;
 pub(crate) use forms::FormSessions;
@@ -248,10 +252,13 @@ pub async fn handle(
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             if let Some(actor) = actor {
                 if admin::is_tool(name) {
-                    return admin::call(&state, actor, session, &headers, id, name, args).await;
+                    return Box::pin(admin::call(
+                        &state, actor, session, &headers, id, name, args,
+                    ))
+                    .await;
                 }
                 if files::is_tool(name) {
-                    return files::call(&state, actor, session, &headers, id, name, args).await;
+                    return files::call(&state, actor, id, name, args).await;
                 }
             }
             if name == forms::TOOL {
