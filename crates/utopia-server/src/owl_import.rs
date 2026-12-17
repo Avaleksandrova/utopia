@@ -128,7 +128,7 @@ fn attr_note(
 
 /// 属性会不会被建出来，以及用什么 datatype。落库与统计共用它，
 /// 免得"预览说会建"和"实际建了"两处各判一次而分叉。
-fn attr_datatype(note: &AttrNote) -> Option<&'static str> {
+pub(crate) fn attr_datatype(note: &AttrNote) -> Option<&'static str> {
     match note {
         AttrNote::Datatype(dt) => Some(dt),
         // 没写 range，或写了但类型表达不了：值仍是字面量，
@@ -411,7 +411,20 @@ pub async fn apply(
     filename: &str,
     bytes: &[u8],
 ) -> AppResult<(Uuid, ImportPlan)> {
-    let (plan, proj, format) = plan(state, kb_id, filename, bytes).await?;
+    let prepared = plan(state, kb_id, filename, bytes).await?;
+    apply_prepared(state, kb_id, actor, via_token, filename, bytes, prepared).await
+}
+
+pub(crate) async fn apply_prepared(
+    state: &AppState,
+    kb_id: Uuid,
+    actor: Uuid,
+    via_token: Option<Uuid>,
+    filename: &str,
+    bytes: &[u8],
+    prepared: (ImportPlan, OwlProjection, RdfFormat),
+) -> AppResult<(Uuid, ImportPlan)> {
+    let (plan, proj, format) = prepared;
 
     // 第一层：原文按内容寻址进 blob。**先存原文再改本体**——投影失败可以重来，
     // 原文丢了就永远回不去
@@ -795,7 +808,46 @@ pub async fn apply(
     Ok((import_id, plan))
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+/// Extraction progress and type usage do not change the schema.
+pub(crate) async fn fingerprint(
+    state: &AppState,
+    kb_id: Uuid,
+    plan: &ImportPlan,
+) -> AppResult<String> {
+    let (mut entities, mut relations) = tokio::try_join!(
+        utopia_store::ontology::entity_type_views(&state.pool, kb_id),
+        utopia_store::ontology::relation_type_views(&state.pool, kb_id)
+    )?;
+    entities.sort_by_key(|e| e.id);
+    relations.sort_by_key(|r| r.id);
+    for e in &mut entities {
+        e.usage = 0;
+        e.parents.sort();
+        e.disjoint.sort();
+    }
+    for r in &mut relations {
+        r.usage = 0;
+        r.domains.sort();
+        r.ranges.sort();
+        r.qualifiers.sort();
+    }
+    let mut ordered = plan.clone();
+    ordered.unprojected.sort();
+    for items in [
+        &mut ordered.classes,
+        &mut ordered.relations,
+        &mut ordered.attributes,
+    ] {
+        items.sort_by(|a, b| a.iri.cmp(&b.iri));
+    }
+    Ok(sha256_hex(
+        serde_json::json!([entities, relations, ordered])
+            .to_string()
+            .as_bytes(),
+    ))
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(bytes);

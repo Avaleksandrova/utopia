@@ -167,13 +167,17 @@ impl Fixture {
             "authorization",
             format!("Bearer {}", self.token).parse().unwrap(),
         );
-        respond(
+        let response = handle(
             State(self.state.clone()),
             Path(kb),
             headers,
             Json(json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})),
         )
-        .await
+        .await?;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        Ok(Json(serde_json::from_slice(&body).unwrap()))
     }
 
     /// 一条通知（没有 `id`），经过路由真正挂着的那个处理器
@@ -3893,4 +3897,380 @@ async fn a_query_step_carries_its_sql_rows_and_failure() -> anyhow::Result<()> {
     let removed = utopia_store::datasources::delete(&f.state.pool, id).await;
     let cleanup = f.clean().await;
     result.and(removed.map_err(Into::into)).and(cleanup)
+}
+
+async fn choose(f: &Fixture, h: &HeaderMap, call: Value, index: usize) -> anyhow::Result<Value> {
+    use futures_util::StreamExt;
+    let mut stream = post(f, h, call).await.into_body().into_data_stream();
+    let form = event(&stream.next().await.unwrap()?);
+    let schema = &form["params"]["requestedSchema"];
+    let key = schema["required"][0].as_str().unwrap();
+    let reply = json!({"jsonrpc":"2.0","id":form["id"],"result":{"action":"accept","content":{(key):schema["properties"][key]["enum"][index]}}});
+    assert_eq!(
+        post(f, h, reply.clone()).await.status(),
+        StatusCode::ACCEPTED
+    );
+    let done = event(&stream.next().await.unwrap()?);
+    assert_ne!(post(f, h, reply).await.status(), StatusCode::ACCEPTED);
+    Ok(done)
+}
+
+async fn post(f: &Fixture, h: &HeaderMap, message: Value) -> Response {
+    handle(State(f.state.clone()), Path(f.kb), h.clone(), Json(message))
+        .await
+        .unwrap_or_else(IntoResponse::into_response)
+}
+fn event(bytes: &[u8]) -> Value {
+    let data = std::str::from_utf8(bytes)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("data:"))
+        .unwrap();
+    serde_json::from_str(data).unwrap()
+}
+
+#[tokio::test]
+async fn admin_file_tools_are_scoped_and_import_once_after_replay() -> anyhow::Result<()> {
+    use futures_util::StreamExt;
+    async fn body(response: Response) -> anyhow::Result<Value> {
+        Ok(serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 1024 * 1024).await?,
+        )?)
+    }
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let pool = &f.state.pool;
+    let user = utopia_store::tokens::authenticate(pool, &f.token)
+        .await?
+        .user_id;
+    let (meta, token) =
+        utopia_store::tokens::issue(pool, user, "files", "write", Some(&[f.kb]), None).await?;
+    let actor = forms::Actor {
+        kb: f.kb,
+        user,
+        token: meta.id,
+    };
+    let mut h = HeaderMap::new();
+    h.insert("authorization", format!("Bearer {token}").parse()?);
+    h.insert("accept", "application/json, text/event-stream".parse()?);
+    let list = json!({"jsonrpc":"2.0","id":0,"method":"tools/list"});
+    let call = |name: &str, args: Value| json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":name,"arguments":args}});
+    let folder = call("create_folder", json!({"name":"Test folder"}));
+    assert_eq!(
+        body(post(&f, &h, folder.clone()).await).await?["error"]["code"],
+        -32601
+    );
+    sqlx::query("UPDATE kb_members SET role='admin' WHERE kb_id=$1 AND user_id=$2")
+        .bind(f.kb)
+        .bind(user)
+        .execute(pool)
+        .await?;
+    let init = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":{"elicitation":{"form":{}}}}});
+    assert_eq!(
+        body(post(&f, &h, folder.clone()).await).await?["error"]["code"],
+        -32601
+    );
+    let start = post(&f, &h, init.clone()).await;
+    h.insert("mcp-session-id", start.headers()["mcp-session-id"].clone());
+    let tools = body(post(&f, &h, list).await).await?;
+    let tools = tools["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 27);
+    assert_eq!(
+        tools
+            .iter()
+            .filter(|t| files::is_tool(t["name"].as_str().unwrap()))
+            .count(),
+        9
+    );
+    let cancelled = choose(&f, &h, folder.clone(), 0).await?;
+    assert_eq!(cancelled["result"]["structuredContent"]["applied"], false);
+    let parent = choose(&f, &h, folder.clone(), 1).await?["result"]["structuredContent"]
+        ["folder_id"]
+        .clone();
+    assert_eq!(
+        choose(&f, &h, folder, 1).await?["result"]["structuredContent"]["created"],
+        false
+    );
+    let child = call("create_folder", json!({"name":"Nested","parent_id":parent}));
+    let child = choose(&f, &h, child, 1).await?;
+    let new_fact = Uuid::now_v7();
+    sqlx::query("INSERT INTO facts(id,kb_id,subject_id,predicate_id,object_id,valid_from,valid_from_precision,recorded_at)
+        SELECT $1,kb_id,subject_id,predicate_id,subject_id,'2026-04-01','day',now() FROM facts WHERE id=$2")
+        .bind(new_fact).bind(f.corrected).execute(pool).await?;
+    let conflict = Uuid::now_v7();
+    sqlx::query("INSERT INTO fact_conflicts(id,kb_id,old_fact_id,new_fact_id,reason) VALUES($1,$2,$3,$4,'no_time')")
+        .bind(conflict).bind(f.kb).bind(f.corrected).bind(new_fact).execute(pool).await?;
+    let request = call(
+        "request_review_decision",
+        json!({"queue":"conflicts","item_id":conflict,"recommendation":"Keep both","reason":"Test evidence"}),
+    );
+    let mut forged = request.clone();
+    forged["params"]["arguments"]["action"] = json!("keep");
+    assert_eq!(
+        body(post(&f, &h, forged).await).await?["error"]["code"],
+        -32602
+    );
+    let result = choose(&f, &h, request.clone(), 0).await?;
+    assert_eq!(result["result"]["structuredContent"]["applied"], false);
+    assert!(utopia_store::temporal::open_conflict(pool, f.kb, conflict)
+        .await?
+        .is_some());
+    let result = choose(&f, &h, request, 3).await?;
+    assert_eq!(
+        result["result"]["structuredContent"]["applied"], true,
+        "{result}"
+    );
+    assert!(utopia_store::temporal::open_conflict(pool, f.kb, conflict)
+        .await?
+        .is_none());
+    let id = uuid(&child["result"]["structuredContent"]["folder_id"]);
+    let bytes = b"# Hello from MCP";
+    let doc = files::upload(&f.state, actor, "a.md", Some(id), "text/markdown", bytes).await?;
+    assert_eq!(doc["duplicate"], false);
+    let duplicate = files::upload(&f.state, actor, "b.md", None, "text/markdown", bytes).await?;
+    assert_eq!(duplicate["duplicate"], true);
+    assert_eq!(duplicate["document_id"], doc["document_id"]);
+    assert_eq!(duplicate["source_id"], json!(id));
+    let docs = body(post(&f, &h, call("list_documents", json!({"folder_id":id}))).await).await?;
+    assert_eq!(docs["result"]["structuredContent"]["total"], 1);
+    let status = call(
+        "get_document_status",
+        json!({"document_id":doc["document_id"]}),
+    );
+    assert_eq!(
+        body(post(&f, &h, status).await).await?["result"]["structuredContent"]["status"],
+        "pending"
+    );
+    let pdf = include_bytes!("../../testdata/ark-ocr-pages.pdf");
+    let uploaded = files::upload(&f.state, actor, "scan.pdf", None, "application/pdf", pdf).await?;
+    let stored = utopia_store::documents::get(pool, uuid(&uploaded["document_id"])).await?;
+    assert_eq!(stored.mime, "application/pdf");
+    assert_eq!(stored.size_bytes, pdf.len() as i64);
+    assert_eq!(
+        f.state.blob.get(&stored.sha256).await?.as_slice(),
+        pdf.as_slice()
+    );
+    let bad = call(
+        "upload_document_from_url",
+        json!({"url":"http://127.0.0.1/test","filename":"bad.md"}),
+    );
+    assert_eq!(
+        body(post(&f, &h, bad).await).await?["result"]["isError"],
+        true
+    );
+
+    let ttl=b"@prefix owl: <http://www.w3.org/2002/07/owl#> . <https://example.org/Building> a owl:Class .";
+    let rdf = br#"<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:owl="http://www.w3.org/2002/07/owl#">
+        <owl:Class rdf:about="https://example.org/Office"/>
+    </rdf:RDF>"#;
+    let xml = imports::preview(&f.state, actor, "schema.owl".into(), rdf.to_vec()).await?;
+    assert_eq!(xml["plan"]["format"], "rdfxml");
+    assert_eq!(
+        xml["plan"]["classes"][0]["iri"],
+        "https://example.org/Office"
+    );
+    let preview = imports::preview(&f.state, actor, "schema.ttl".into(), ttl.to_vec()).await?;
+    assert_eq!(preview["plan"]["format"], "turtle");
+    let stale = imports::preview(&f.state, actor, "schema.ttl".into(), ttl.to_vec()).await?;
+    let apply = |p: &Value| {
+        call(
+            "apply_ontology_import",
+            json!({"preview_id":p["preview_id"]}),
+        )
+    };
+    let mut forged = apply(&preview);
+    forged["params"]["arguments"]["confirmed"] = json!(true);
+    assert_eq!(
+        body(post(&f, &h, forged).await).await?["error"]["code"],
+        -32602
+    );
+    let violation = Uuid::now_v7();
+    let mut expected = None;
+    for (p, action) in [
+        (&preview, "cancel"),
+        (&preview, "accept"),
+        (&stale, "accept"),
+    ] {
+        if p == &stale {
+            // A stale import must preserve this violation even though reconciliation would remove it.
+            sqlx::query(
+                "INSERT INTO axiom_violations (id, kb_id, kind, left_fact, right_fact)
+                 VALUES ($1, $2, 'functional', $3, $3)",
+            )
+            .bind(violation)
+            .bind(f.kb)
+            .bind(f.fact)
+            .execute(pool)
+            .await?;
+        }
+        let start = post(&f, &h, init.clone()).await;
+        h.insert("mcp-session-id", start.headers()["mcp-session-id"].clone());
+        let mut stream = post(&f, &h, apply(p)).await.into_body().into_data_stream();
+        let form = event(&stream.next().await.unwrap()?);
+        let schema = &form["params"]["requestedSchema"];
+        let key = schema["required"][0].as_str().unwrap();
+        if p == &preview {
+            assert_eq!(key, expected.get_or_insert(key.to_owned()).as_str());
+        }
+        let mut result = json!({"action":action});
+        if action == "accept" {
+            result["content"] = json!({(key):schema["properties"][key]["enum"][1]});
+        }
+        let reply = json!({"jsonrpc":"2.0","id":form["id"],"result":result});
+        assert_eq!(post(&f, &h, reply).await.status(), StatusCode::ACCEPTED);
+        let done = event(&stream.next().await.unwrap()?);
+        let result = &done["result"]["structuredContent"];
+        if action == "cancel" {
+            assert_eq!(result["applied"], false);
+            assert!(utopia_store::ontology::list_imports(pool, f.kb)
+                .await?
+                .is_empty());
+        } else if p == &preview {
+            assert_eq!(result["applied"], true, "{done}");
+            let repeat = body(post(&f, &h, apply(p)).await).await?;
+            assert_eq!(
+                repeat["result"]["structuredContent"]["import_id"],
+                result["import_id"]
+            );
+        } else {
+            assert_eq!(done["result"]["isError"], true, "{done}");
+            assert_eq!(result["applied"], false);
+            assert_eq!(
+                result["error"],
+                "Схема изменилась. Подготовьте новый просмотр."
+            );
+            let status = sqlx::query_scalar::<_, String>(
+                "SELECT status FROM axiom_violations WHERE id = $1 AND kb_id = $2",
+            )
+            .bind(violation)
+            .bind(f.kb)
+            .fetch_optional(pool)
+            .await?;
+            assert_eq!(status.as_deref(), Some("open"));
+        }
+    }
+    assert_eq!(
+        utopia_store::ontology::list_imports(pool, f.kb)
+            .await?
+            .len(),
+        1
+    );
+    f.clean().await
+}
+
+#[tokio::test]
+async fn conflict_form_replays_without_resolving_or_accepting_a_direct_choice() -> anyhow::Result<()>
+{
+    use futures_util::StreamExt;
+
+    let Some(f) = Fixture::new().await? else {
+        return Ok(());
+    };
+    let pool = &f.state.pool;
+    let user = utopia_store::tokens::authenticate(pool, &f.token)
+        .await?
+        .user_id;
+    let token = utopia_store::tokens::issue(pool, user, "forms", "write", Some(&[f.kb]), None)
+        .await?
+        .1;
+    let mut h = HeaderMap::new();
+    h.insert("authorization", format!("Bearer {token}").parse()?);
+    h.insert("accept", "application/json, text/event-stream".parse()?);
+    let init = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"capabilities":{"elicitation":{"form":{}}}}});
+    assert!(!post(&f, &h, init.clone())
+        .await
+        .headers()
+        .contains_key("mcp-session-id"));
+    sqlx::query("UPDATE kb_members SET role='admin' WHERE kb_id=$1 AND user_id=$2")
+        .bind(f.kb)
+        .bind(user)
+        .execute(pool)
+        .await?;
+    let conflict = Uuid::new_v4();
+    sqlx::query("INSERT INTO fact_conflicts(id,kb_id,old_fact_id,new_fact_id,reason) VALUES($1,$2,$3,$4,'no_time')")
+        .bind(conflict).bind(f.kb).bind(f.fact).bind(f.corrected).execute(pool).await?;
+    let call = json!({"jsonrpc":"2.0","id":"original","method":"tools/call",
+        "params":{"name":forms::TOOL,"arguments":{"conflict_id":conflict}}});
+    let rejected = post(&f, &h, call.clone()).await;
+    assert!(rejected.headers()["content-type"] == "application/json");
+    let mut first = None;
+    for action in ["cancel", "decline", "accept"] {
+        let start = post(&f, &h, init.clone()).await;
+        h.insert("mcp-session-id", start.headers()["mcp-session-id"].clone());
+        let response = post(&f, &h, call.clone()).await;
+        let mut stream = response.into_body().into_data_stream();
+        let request = event(&stream.next().await.unwrap()?);
+        assert_eq!(request["method"], "elicitation/create");
+        assert!(request["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Alice"));
+        assert_eq!(
+            &request["params"],
+            first.get_or_insert(request["params"].clone())
+        );
+        let schema = &request["params"]["requestedSchema"];
+        let key = schema["required"][0].as_str().unwrap();
+        let choice = &schema["properties"][key]["enum"][1];
+        let mut result = json!({"action":action});
+        if action == "accept" {
+            result["content"] = json!({(key):choice});
+        }
+        let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+        let mut wrong = h.clone();
+        wrong.insert("mcp-session-id", Uuid::new_v4().to_string().parse()?);
+        assert_eq!(
+            post(&f, &wrong, reply.clone()).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            post(&f, &h, reply.clone()).await.status(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(post(&f, &h, reply).await.status(), StatusCode::NOT_FOUND);
+        let done = event(&stream.next().await.unwrap()?);
+        assert_eq!(done["id"], "original");
+        let body = &done["result"]["structuredContent"];
+        assert_eq!(body["applied"], false);
+        assert_eq!(body["action"], action);
+        if action == "accept" {
+            assert_eq!(body["choice"], *choice);
+        }
+        assert!(stream.next().await.is_none());
+    }
+    let mut injected = call;
+    injected["params"]["arguments"]["confirmed"] = json!(true);
+    let body = axum::body::to_bytes(post(&f, &h, injected).await.into_body(), 8192).await?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body)?["error"]["code"],
+        -32602
+    );
+    assert!(utopia_store::temporal::open_conflict(pool, f.kb, conflict)
+        .await?
+        .is_some());
+    assert!(
+        utopia_store::temporal::open_conflict(pool, f.other_kb, conflict)
+            .await?
+            .is_none()
+    );
+    let demo = json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":forms::TOOL,"arguments":{}}});
+    let mut stream = post(&f, &h, demo.clone())
+        .await
+        .into_body()
+        .into_data_stream();
+    let form = event(&stream.next().await.unwrap()?);
+    assert!(form["params"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("Учебный пример"));
+    assert_eq!(
+        close_session(State(f.state.clone()), Path(f.kb), h.clone())
+            .await
+            .ok(),
+        Some(StatusCode::NO_CONTENT)
+    );
+    let after = post(&f, &h, demo).await;
+    assert_eq!(after.headers()["content-type"], "application/json");
+    f.clean().await
 }

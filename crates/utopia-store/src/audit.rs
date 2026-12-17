@@ -133,7 +133,10 @@ pub async fn review_history(
     offset: i64,
 ) -> AppResult<(Vec<AuditEventView>, i64)> {
     const COND: &str = "e.kb_id = $1 AND (e.action LIKE 'review.%' OR e.action LIKE 'fact.%'
-                        OR e.action LIKE 'conflict.%' OR e.action LIKE 'merge.%')";
+                        OR e.action LIKE 'conflict.%' OR e.action LIKE 'merge.%'
+                        OR e.action LIKE 'mapping.%' OR e.action LIKE 'alignment.%'
+                        OR e.action LIKE 'errata.%' OR e.action LIKE 'violation.%'
+                        OR e.action LIKE 'defect.%' OR e.action='consistency.checked')";
     let rows: Vec<AuditEventView> = sqlx::query_as(&format!(
         "SELECT e.id, e.action, e.target_kind, e.target_id, e.detail,
                 e.actor_id, u.display_name AS actor_name, e.created_at

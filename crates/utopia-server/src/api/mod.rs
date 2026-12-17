@@ -14,6 +14,7 @@ mod jobs_routes;
 mod kbs;
 mod mapping_routes;
 mod mcp;
+pub(crate) use mcp::{FormSessions, ImportCache};
 mod members_routes;
 pub mod oidc_routes;
 mod ontology_regression_routes;
@@ -235,7 +236,10 @@ pub fn router(state: AppState, cfg: &AppConfig) -> Router {
             "/admin/data-sources/{id}/grants/{workspace_id}",
             axum::routing::put(datasource_routes::grant).delete(datasource_routes::revoke),
         )
-        .route("/kbs/{id}/mcp", post(mcp::handle))
+        .route(
+            "/kbs/{id}/mcp",
+            post(mcp::handle).delete(mcp::close_session),
+        )
         .route(
             "/me/tokens",
             get(token_routes::list).post(token_routes::issue),

@@ -159,13 +159,40 @@ async fn build_client(
 
 /// GET 一个 URL，自己跟重定向。
 pub async fn get(raw_url: &str, reach: Reach, limits: Limits) -> Result<Fetched, FetchError> {
-    // DNS and redirect validation also consume the overall budget.
-    tokio::time::timeout(limits.overall_timeout, get_inner(raw_url, reach, limits))
-        .await
-        .map_err(|_| FetchError::Status(408))?
+    get_as(raw_url, reach, limits, ResponseMode::Default).await
 }
 
-async fn get_inner(raw_url: &str, reach: Reach, limits: Limits) -> Result<Fetched, FetchError> {
+#[derive(Clone, Copy, PartialEq)]
+enum ResponseMode {
+    Default,
+    File,
+}
+
+pub(crate) async fn get_file(raw_url: &str, limits: Limits) -> Result<Fetched, FetchError> {
+    get_as(raw_url, Reach::Content, limits, ResponseMode::File).await
+}
+
+async fn get_as(
+    raw_url: &str,
+    reach: Reach,
+    limits: Limits,
+    mode: ResponseMode,
+) -> Result<Fetched, FetchError> {
+    // DNS and redirect validation also consume the overall budget.
+    tokio::time::timeout(
+        limits.overall_timeout,
+        get_inner(raw_url, reach, limits, mode),
+    )
+    .await
+    .map_err(|_| FetchError::Status(408))?
+}
+
+async fn get_inner(
+    raw_url: &str,
+    reach: Reach,
+    limits: Limits,
+    mode: ResponseMode,
+) -> Result<Fetched, FetchError> {
     if reach == Reach::Content {
         validate_content_url(raw_url)?;
     }
@@ -181,7 +208,9 @@ async fn get_inner(raw_url: &str, reach: Reach, limits: Limits) -> Result<Fetche
         // 交给 reqwest 跟就等于没人看它跟去了哪里
         let client = build_client(&url, reach, limits.with_overall(remaining), false).await?;
         let mut request = client.get(url.clone());
-        if reach == Reach::Content {
+        if mode == ResponseMode::File {
+            request = request.header(reqwest::header::ACCEPT, "*/*");
+        } else if reach == Reach::Content {
             request = request.header(
                 reqwest::header::ACCEPT,
                 "text/html,application/xhtml+xml,text/markdown",
@@ -211,7 +240,10 @@ async fn get_inner(raw_url: &str, reach: Reach, limits: Limits) -> Result<Fetche
             url = next;
             continue;
         }
-        if !response.status().is_success() {
+        // Never persist a partial response as the original file.
+        if !response.status().is_success()
+            || (mode == ResponseMode::File && response.status() != reqwest::StatusCode::OK)
+        {
             return Err(FetchError::Status(response.status().as_u16()));
         }
         return read_bounded(response, url, limits.max_bytes).await;
@@ -605,6 +637,24 @@ mod tests {
             .expect("操作者填的内网地址该抓得到");
         assert_eq!(page.mime, "text/html");
         assert!(String::from_utf8_lossy(&page.bytes).contains("hello"));
+    }
+
+    #[tokio::test]
+    async fn file_download_requests_binary_content_and_rejects_partial_responses() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::header("accept", "*/*"))
+            .respond_with(wiremock::ResponseTemplate::new(206).set_body_bytes(vec![0xff, 0]))
+            .mount(&server)
+            .await;
+        let out = get_as(
+            &server.uri(),
+            Reach::Operator,
+            Limits::default(),
+            ResponseMode::File,
+        )
+        .await;
+        assert!(matches!(out, Err(FetchError::Status(206))), "{out:?}");
     }
 
     #[tokio::test]

@@ -617,7 +617,7 @@ fn hex(bytes: &[u8]) -> String {
 /// 公告、备案一类的语料通常按日期命名，是正文里写「2024年2月29日 公告」还是
 /// 文件名叫「2024-02-29_gaoshu.txt」，对读的人来说是一个东西，但只有文件名
 /// 这条路在 multipart 落库之前就拍得到。日期格式与正文保持一致（ISO 或中文全形）。
-fn content_time(filename: &str, bytes: &[u8]) -> Option<chrono::DateTime<chrono::Utc>> {
+pub(super) fn content_time(filename: &str, bytes: &[u8]) -> Option<chrono::DateTime<chrono::Utc>> {
     if !is_text_extension(filename) {
         return None;
     }

@@ -193,6 +193,7 @@ pub async fn create_entity_type(
     Json(req): Json<EntityTypeReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Editor).await?;
+    let _guard = state.lock_schema(kb_id).await;
     let key = req
         .key
         .as_deref()
@@ -242,6 +243,7 @@ pub async fn update_entity_type(
     Json(req): Json<EntityTypeReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Editor).await?;
+    let _guard = state.lock_schema(kb_id).await;
     utopia_store::ontology::update_entity_type(
         &state.pool,
         kb_id,
@@ -283,6 +285,7 @@ pub async fn delete_entity_type(
     Path((kb_id, id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Editor).await?;
+    let _guard = state.lock_schema(kb_id).await;
     utopia_store::ontology::delete_entity_type(&state.pool, kb_id, id).await?;
     let _ = utopia_store::audit::record(
         &state.pool,
@@ -384,6 +387,7 @@ pub async fn create_relation_type(
     Json(req): Json<RelationTypeReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Editor).await?;
+    let _guard = state.lock_schema(kb_id).await;
     let key = req
         .key
         .as_deref()
@@ -432,6 +436,7 @@ pub async fn update_relation_type(
     Json(req): Json<RelationTypeReq>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Editor).await?;
+    let _guard = state.lock_schema(kb_id).await;
     utopia_store::ontology::update_relation_type(
         &state.pool,
         kb_id,
@@ -476,6 +481,7 @@ pub async fn delete_relation_type(
     Path((kb_id, id)): Path<(Uuid, Uuid)>,
 ) -> ApiResult<Json<serde_json::Value>> {
     require_kb(&state, &user, kb_id, Role::Editor).await?;
+    let _guard = state.lock_schema(kb_id).await;
     utopia_store::ontology::delete_relation_type(&state.pool, kb_id, id).await?;
     let _ = utopia_store::audit::record(
         &state.pool,
@@ -670,40 +676,64 @@ pub async fn apply_import(
     let user = caller.user;
     require_kb(&state, &user, kb_id, Role::Editor).await?;
     let (filename, bytes) = read_upload(multipart).await?;
+    import_file(&state, kb_id, user.id, token_id, &filename, &bytes, None).await
+}
+
+pub(super) async fn import_file(
+    state: &AppState,
+    kb_id: Uuid,
+    actor: Uuid,
+    token_id: Option<Uuid>,
+    filename: &str,
+    bytes: &[u8],
+    expected: Option<&str>,
+) -> ApiResult<Json<serde_json::Value>> {
     // 导入会改判据（公理链、domain/range、父边）：先把旧本体下会检出的违规
     // 记下来（0062），apply 落库后按新本体对账——在旧判据下检出过的陈行以
     // criterion_changed 收场，不是整批抹掉；对账失败如实报错，不假装干净
     // 基线跑在同一条事务里：autocommit 连接上每条语句各看一个快照，
     // 半途有别的提交进来会把两个时刻混成一份基线
+    let _guard = state.lock_schema(kb_id).await;
+    let prepared = crate::owl_import::plan(state, kb_id, filename, bytes).await?;
+    // Validate the plan first. Even collecting baseline violations may write rules.
+    if let Some(expected) = expected {
+        if crate::owl_import::fingerprint(state, kb_id, &prepared.0).await? != expected {
+            return Err(AppError::invalid(
+                "stale_ontology_preview",
+                "Ontology changed after preview",
+            )
+            .into());
+        }
+    }
     let mut baseline_tx = state.pool.begin().await?;
     let was_detected = utopia_store::reasoning::detection_keys(&mut baseline_tx, kb_id).await?;
     baseline_tx.commit().await?;
-    let (import_id, plan) =
-        match crate::owl_import::apply(&state, kb_id, user.id, token_id, &filename, &bytes).await {
-            Ok(v) => v,
-            Err(e) => {
-                // apply 是多笔提交：中途失败时一部分判据已经落了。尽力对账——
-                // 已提交的判据是「当前本体」，open 行不能带着旧判据过夜。对账
-                // 自身失败只记告警，原错误照样返回，不吞
-                match state.pool.begin().await {
-                    Ok(mut tx) => {
-                        if let Err(re) = utopia_store::reasoning::reconcile_ontology(
-                            &mut tx,
-                            kb_id,
-                            &was_detected,
-                        )
-                        .await
-                        {
-                            tracing::warn!(error = ?re, "导入失败后的违规对账也没跑成");
-                        } else if let Err(ce) = tx.commit().await {
-                            tracing::warn!(error = ?ce, "导入失败后的违规对账提交失败");
-                        }
+    let (import_id, plan) = match crate::owl_import::apply_prepared(
+        state, kb_id, actor, token_id, filename, bytes, prepared,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            // apply 是多笔提交：中途失败时一部分判据已经落了。尽力对账——
+            // 已提交的判据是「当前本体」，open 行不能带着旧判据过夜。对账
+            // 自身失败只记告警，原错误照样返回，不吞
+            match state.pool.begin().await {
+                Ok(mut tx) => {
+                    if let Err(re) =
+                        utopia_store::reasoning::reconcile_ontology(&mut tx, kb_id, &was_detected)
+                            .await
+                    {
+                        tracing::warn!(error = ?re, "导入失败后的违规对账也没跑成");
+                    } else if let Err(ce) = tx.commit().await {
+                        tracing::warn!(error = ?ce, "导入失败后的违规对账提交失败");
                     }
-                    Err(be) => tracing::warn!(error = ?be, "导入失败后连对账事务都开不了"),
                 }
-                return Err(e.into());
+                Err(be) => tracing::warn!(error = ?be, "导入失败后连对账事务都开不了"),
             }
-        };
+            return Err(e.into());
+        }
+    };
     // apply 自己分多笔提交，这笔事务只做对账：`open` 的意思是对账于当前本体
     let mut tx = state.pool.begin().await?;
     let violations =
@@ -712,7 +742,7 @@ pub async fn apply_import(
     // 本体多了类和属性：没有类时判成「没有」的类别词、对不上属性的签名要重判（0044 对齐）。
     // 与编辑器同一步：先补向量再排类别词对齐，它收尾时排短语对齐。补向量那份 apply 已经
     // 排了，撞上排着的不再排；导入已经落库，排不上也不把它报成失败
-    let _ = reindex_then_align(&state, kb_id, "align_types").await;
+    let _ = reindex_then_align(state, kb_id, "align_types").await;
     state.emit_review(kb_id);
     Ok(Json(
         json!({ "import_id": import_id, "plan": plan, "violations": violations }),
@@ -731,7 +761,7 @@ pub async fn list_imports(
 
 /// 取 multipart 里的第一个文件。上限 8 MB——FOAF 44 KB、DCTerms 48 KB，
 /// FIBO 那种大部头分模块也在几百 KB 量级；再大多半是传错了东西。
-const MAX_ONTOLOGY_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_ONTOLOGY_BYTES: usize = 8 * 1024 * 1024;
 
 async fn read_upload(
     mut multipart: axum::extract::Multipart,

@@ -1436,6 +1436,24 @@ pub async fn list_conflicts(
     limit: i64,
     offset: i64,
 ) -> AppResult<Vec<ConflictView>> {
+    open_conflicts(pool, kb_id, None, limit, offset).await
+}
+
+pub async fn open_conflict(
+    pool: &PgPool,
+    kb_id: Uuid,
+    id: Uuid,
+) -> AppResult<Option<ConflictView>> {
+    Ok(open_conflicts(pool, kb_id, Some(id), 1, 0).await?.pop())
+}
+
+async fn open_conflicts(
+    pool: &PgPool,
+    kb_id: Uuid,
+    id: Option<Uuid>,
+    limit: i64,
+    offset: i64,
+) -> AppResult<Vec<ConflictView>> {
     // **这里从前有一条 UPDATE。**读之前先把「有一边已经作废」的冲突改成
     // resolved / stale / now()——清理是对的，位置是错的：`resolved_at` 于是记的是
     // 有人打开这一页的时刻，而没人打开的库里陈冲突永远开着。退场现在钉在作废
@@ -1455,13 +1473,14 @@ pub async fn list_conflicts(
          JOIN relation_types r ON r.id = fo.predicate_id
          LEFT JOIN entities oo ON oo.id = fo.object_id
          LEFT JOIN entities no_ ON no_.id = fn_.object_id
-         WHERE c.kb_id = $1 AND c.status = 'open'
+         WHERE c.kb_id = $1 AND c.status = 'open' AND ($4::uuid IS NULL OR c.id = $4)
          ORDER BY c.created_at DESC, c.id DESC
          LIMIT $2 OFFSET $3",
     )
     .bind(kb_id)
     .bind(limit)
     .bind(offset)
+    .bind(id)
     .fetch_all(pool)
     .await?;
     Ok(rows)

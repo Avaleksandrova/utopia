@@ -17,8 +17,12 @@ pub struct AppEvent {
     pub document_id: Option<Uuid>,
 }
 
+type SchemaLocks =
+    std::sync::Mutex<std::collections::HashMap<Uuid, std::sync::Weak<tokio::sync::Mutex<()>>>>;
+
 #[derive(Clone)]
 pub struct AppState {
+    schema_locks: Arc<SchemaLocks>,
     pub pool: PgPool,
     pub jwt_secret: String,
     pub search: Arc<SearchIndex>,
@@ -41,6 +45,8 @@ pub struct AppState {
     /// 按模型的并发闸门：后台任务调 LLM 前取许可。限额存库，改完即时生效
     pub model_gates: Arc<crate::llm_util::ModelGates>,
     pub events: broadcast::Sender<AppEvent>,
+    pub(crate) mcp_forms: Arc<crate::api::FormSessions>,
+    pub(crate) mcp_imports: Arc<crate::api::ImportCache>,
     /// 正在生成的回答，按会话查。**刷新页面之后还能接上**（见 `live`）
     pub live: Arc<crate::live::Registry>,
     /// 表的 owner 的连接串：迁移身份与运行身份分开时才有（`UTOPIA_MIGRATION_URL`）。
@@ -51,6 +57,21 @@ pub struct AppState {
 impl AppState {
     /// `jwt_secret` 由入口解析：环境变量给了就是它，否则是库里那条（首启时生成）。
     /// 不从 cfg 里取，是因为到这一步它必须已经是确定的一个值，而不是 Option。
+    /// Serialize schema edits and imports for the same KB within this process.
+    pub(crate) async fn lock_schema(&self, kb: Uuid) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.schema_locks.lock().unwrap();
+            locks.retain(|_, entry| entry.strong_count() > 0);
+            let entry = locks.entry(kb).or_default();
+            entry.upgrade().unwrap_or_else(|| {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                *entry = Arc::downgrade(&lock);
+                lock
+            })
+        };
+        lock.lock_owned().await
+    }
+
     pub fn new(
         pool: PgPool,
         cfg: &AppConfig,
@@ -79,6 +100,9 @@ impl AppState {
             chat_clients: Arc::new(crate::llm_util::ConversationClients::default()),
             model_gates: Arc::new(crate::llm_util::ModelGates::default()),
             events,
+            schema_locks: Arc::default(),
+            mcp_forms: Arc::default(),
+            mcp_imports: Arc::default(),
             live: Arc::new(crate::live::Registry::default()),
             owner_database_url: cfg.migration_url.clone(),
         }

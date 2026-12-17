@@ -12,10 +12,21 @@
 //! > 校验 scope 要在每个工具入口，不在握手。`revoked_at` 中途被写上时必须
 //! > 立刻生效。
 //!
-//! 这里做成无状态之后，那条性质是白得的——没有「连接」这个东西可以被信任。
-//!
-//! **响应用 `application/json` 而不是 SSE。** 规范允许两者，而这些工具是
-//! 一问一答，没有服务端主动推的东西；SSE 是给通知用的，这一版不需要。
+//! Ordinary calls return JSON. A form reply arrives in a separate POST
+//! while the original tools/call stream stays open.
+
+#[path = "mcp_admin.rs"]
+mod admin;
+#[path = "mcp_files.rs"]
+mod files;
+#[path = "mcp_forms.rs"]
+mod forms;
+#[path = "mcp_imports.rs"]
+mod imports;
+#[path = "mcp_review.rs"]
+mod review;
+pub(crate) use forms::FormSessions;
+pub(crate) use imports::ImportCache;
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -79,7 +90,7 @@ type Authorized = (
     utopia_core::models::User,
     utopia_store::tokens::Authenticated,
     utopia_core::models::KnowledgeBase,
-    bool,
+    Option<Role>,
 );
 
 async fn authorize(
@@ -105,11 +116,12 @@ async fn authorize(
     let kb = utopia_store::access::require_kb(&state.pool, &user, kb_id, Role::Viewer).await?;
     // **收窄两次。** 令牌勾了 write 只是没把写排除掉；能不能写，问的是这个人
     // 在这个库里的角色——一枚 scope 全开的令牌落在 viewer 手上仍旧只能读
-    let can_write = auth.can_write()
-        && utopia_store::access::kb_role(&state.pool, &user, &kb)
-            .await?
-            .is_some_and(|role| role >= Role::Editor);
-    Ok((user, auth, kb, can_write))
+    let write_role = if auth.can_write() {
+        utopia_store::access::kb_role(&state.pool, &user, &kb).await?
+    } else {
+        None
+    };
+    Ok((user, auth, kb, write_role))
 }
 
 /// OpenAI 形状 → MCP 形状。
@@ -169,6 +181,16 @@ fn rpc_err(id: Option<Value>, code: i64, message: &str) -> Json<Value> {
     }))
 }
 
+pub async fn close_session(
+    State(state): State<AppState>,
+    Path(kb_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> ApiResult<StatusCode> {
+    let (_, auth, _, role) = authorize(&state, &headers, kb_id).await?;
+    let actor = forms::Actor::new(&auth, kb_id, role);
+    Ok(state.mcp_forms.close(&headers, actor))
+}
+
 /// **通知不回响应体（#1494）。** JSON-RPC 里没有 `id` 的就是通知；Streamable HTTP 规定
 /// 服务端收下通知回 `202 Accepted`、不带体。从前这里回 200 加一个 `id: null` 的结果，
 /// Claude Code 不计较，Codex（rmcp）把它当成坏响应断开。认证照旧先做：一枚坏令牌发的
@@ -179,49 +201,70 @@ pub async fn handle(
     headers: HeaderMap,
     Json(req): Json<Value>,
 ) -> ApiResult<Response> {
+    let (user, auth, kb, write_role) = authorize(&state, &headers, kb_id).await?;
+    let can_write = write_role >= Some(Role::Editor);
+    let actor = forms::Actor::new(&auth, kb_id, write_role);
+    let session = state.mcp_forms.lookup(&headers, actor);
+    if req.get("method").is_none() {
+        return Ok(forms::receive(session, &req));
+    }
     if req.is_object() && req.get("id").is_none() {
-        authorize(&state, &headers, kb_id).await?;
         return Ok(StatusCode::ACCEPTED.into_response());
     }
-    Ok(respond(State(state), Path(kb_id), headers, Json(req))
-        .await?
-        .into_response())
-}
-
-/// 一条带 `id` 的请求：回一个 JSON-RPC 响应
-async fn respond(
-    State(state): State<AppState>,
-    Path(kb_id): Path<Uuid>,
-    headers: HeaderMap,
-    Json(req): Json<Value>,
-) -> ApiResult<Json<Value>> {
-    let (user, auth, kb, can_write) = authorize(&state, &headers, kb_id).await?;
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or(json!({}));
 
     Ok(match method {
-        "initialize" => ok(
-            id,
-            json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": { "tools": { "listChanged": false } },
-                "serverInfo": { "name": "utopia", "version": env!("CARGO_PKG_VERSION") },
-            }),
-        ),
+        "initialize" => {
+            let mut response = ok(
+                id,
+                json!({
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": { "tools": { "listChanged": false } },
+                    "serverInfo": { "name": "utopia", "version": env!("CARGO_PKG_VERSION") },
+                }),
+            )
+            .into_response();
+            state
+                .mcp_forms
+                .negotiate(actor, &params, response.headers_mut());
+            return Ok(response);
+        }
         "ping" => ok(id, json!({})),
-        // **列表跟着这枚令牌变。** 写不了的令牌看不见 `remember`——
-        // 列出一个调不动的工具，等于让对面的 agent 反复试
-        "tools/list" => ok(
-            id,
-            json!({
-                // 传空的数据源列表：`query_data` 没放出来，那份描述也就不必生成
-                "tools": to_mcp_tools(&super::chat::tools_schema(can_write, &[]), can_write)
-            }),
-        ),
+        "tools/list" => {
+            let mut list = to_mcp_tools(&super::chat::tools_schema(can_write, &[]), can_write);
+            if actor.is_some() {
+                list.extend(files::tools(session.is_some()));
+                list.extend(admin::tools(session.is_some()));
+            }
+            if session.is_some() {
+                list.push(forms::tool());
+            }
+            ok(id, json!({ "tools": list }))
+        }
         "tools/call" => {
             let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            if let Some(actor) = actor {
+                if admin::is_tool(name) {
+                    return admin::call(&state, actor, session, &headers, id, name, args).await;
+                }
+                if files::is_tool(name) {
+                    return files::call(&state, actor, session, &headers, id, name, args).await;
+                }
+            }
+            if name == forms::TOOL {
+                let Some(session) = session else {
+                    return Ok(rpc_err(
+                        id,
+                        -32601,
+                        "Admin access, single-KB write token and form support required",
+                    )
+                    .into_response());
+                };
+                return forms::preview(&state, session, &headers, id, args).await;
+            }
             if !is_exposed(name, can_write) {
                 // 三种「不行」要分得开，否则客户端只能反复重试：
                 // 拿不到的工具（query_data）是「这一版没放出来」，写工具是
@@ -234,7 +277,7 @@ async fn respond(
                 } else {
                     format!("Tool '{name}' is not exposed over MCP in this version")
                 };
-                return Ok(rpc_err(id, -32601, &message));
+                return Ok(rpc_err(id, -32601, &message).into_response());
             }
             // 与聊天共用参数守卫：缺少 query 不能变成一次成功的空搜索。
             let result = match super::chat::check_call(
@@ -275,7 +318,8 @@ async fn respond(
             ok(id, tool_result(result))
         }
         other => rpc_err(id, -32601, &format!("Unknown method: {other}")),
-    })
+    }
+    .into_response())
 }
 
 #[cfg(test)]

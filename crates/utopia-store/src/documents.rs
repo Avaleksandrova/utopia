@@ -156,6 +156,36 @@ async fn create_with_time_source(
     Ok(document)
 }
 
+/// Upload without restoring a trashed document on a checksum match.
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_new_upload(
+    pool: &PgPool,
+    kb_id: Uuid,
+    filename: &str,
+    mime: &str,
+    size_bytes: i64,
+    sha256: &str,
+    source_id: Option<Uuid>,
+    content_time: Option<DateTime<Utc>>,
+) -> AppResult<Document> {
+    let mut tx = pool.begin().await?;
+    let document = create_with_version_and_processing_on(
+        &mut tx,
+        kb_id,
+        filename,
+        mime,
+        size_bytes,
+        sha256,
+        source_id,
+        content_time,
+        "content",
+        None,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(document)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn create_with_version_and_processing(
     pool: &PgPool,
