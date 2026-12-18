@@ -156,13 +156,13 @@ pub(super) async fn preview(
     )
 }
 
-pub(super) fn remaining(state: &AppState, a: Actor, id: Uuid) -> AppResult<f64> {
+pub(super) fn deadline(state: &AppState, a: Actor, id: Uuid) -> AppResult<Instant> {
     let entries = state.mcp_imports.previews.lock().unwrap();
     let preview = entries
         .get(&id)
         .filter(|p| p.actor == a)
         .ok_or(AppError::NotFound)?;
-    Ok(TTL.saturating_sub(preview.created.elapsed()).as_secs_f64())
+    Ok(preview.created + TTL)
 }
 
 pub(super) fn inspect(state: &AppState, a: Actor, id: Uuid) -> AppResult<Result<Plan, Value>> {

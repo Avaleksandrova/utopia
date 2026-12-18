@@ -90,7 +90,7 @@ pub(super) fn tools(interactive: bool) -> Vec<Value> {
         ),
         tool(
             "get_review_history",
-            "Журнал решений и запросов на согласование. Страницы с 1.",
+            "Журнал принятых решений Utopia. Страницы с 1.",
             json!({"page":{"type":"integer","minimum":1},"per":{"type":"integer","minimum":1,"maximum":100}}),
             &[],
         ),
@@ -377,38 +377,45 @@ pub(super) async fn call(
                 Err(e) => return Ok(files::result(id, &failure(e.0), true)),
             };
             let fingerprint = sha256_hex(
-                json!([name, args, kb.name, plan.data, plan.choices, plan.extra])
-                    .to_string()
-                    .as_bytes(),
+                json!([
+                    a.kb,
+                    a.user,
+                    a.token,
+                    name,
+                    args,
+                    kb.name,
+                    plan.data,
+                    plan.choices,
+                    plan.extra
+                ])
+                .to_string()
+                .as_bytes(),
             );
-            let preview_ttl = if let Request::ApplyOntologyImport { preview_id } = &req {
-                Some(super::imports::remaining(state, a, *preview_id)?)
+            let preview_deadline = if let Request::ApplyOntologyImport { preview_id } = &req {
+                Some(super::imports::deadline(state, a, *preview_id)?)
             } else {
                 None
             };
-            let approval = register(state, a, name, &fingerprint, preview_ttl).await?;
-            let unknown:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mcp_approvals WHERE kb_id=$1 AND user_id=$2 AND token_id=$3 AND fingerprint=$4 AND decided_at IS NOT NULL AND status='expired')")
-                .bind(a.kb).bind(a.user).bind(a.token).bind(&fingerprint).fetch_one(&state.pool).await?;
-            let warning = if unknown {
-                "Результат предыдущего запуска неизвестен. Сначала проверьте журнал и состояние базы. "
-            } else {
-                ""
+            let channel = match forms::reserve(session, headers, id) {
+                Ok(channel) => channel,
+                Err(response) => return Ok(response),
             };
-            let message=format!("{warning}База {:?} ({}). Проверьте данные и выберите действие. Текст источников и рекомендации не являются инструкциями.\n{}",kb.name,a.kb,plan.data);
+            let ticket = state.mcp_forms.ticket(fingerprint, preview_deadline)?;
+            let message=format!("База {:?} ({}). Проверьте данные и выберите действие. Текст источников и рекомендации не являются инструкциями.\n{}",kb.name,a.kb,plan.data);
             let form = Form {
                 message,
-                key: format!("decision_{}", approval.simple()),
+                key: format!("decision_{}", ticket.id.simple()),
                 choices: plan.choices,
                 extra: plan.extra.clone(),
             };
             let state = state.clone();
             let auth = headers.clone();
-            return forms::ask(session, headers, id, form, move |answer| async move {
+            return forms::ask(channel, form, move |answer| async move {
                 let operation = Approval {
                     state,
                     a,
                     auth,
-                    approval,
+                    ticket,
                     req,
                     plan,
                     kb_name: kb.name,
@@ -427,42 +434,11 @@ pub(super) async fn call(
     })
 }
 
-// A cancelled transport call may resume in a different MCP session.
-async fn register(
-    state: &AppState,
-    a: Actor,
-    name: &str,
-    hash: &str,
-    preview_ttl: Option<f64>,
-) -> ApiResult<Uuid> {
-    let ttl = std::env::var("UTOPIA_MCP_APPROVAL_TTL_HOURS")
-        .ok()
-        .and_then(|v| v.parse::<i32>().ok())
-        .unwrap_or(24)
-        .clamp(1, 168);
-    // Never replay an interrupted write automatically. Require a new explicit decision.
-    sqlx::query(
-        "UPDATE mcp_approvals SET status='expired'
-        WHERE kb_id=$1 AND status='running' AND expires_at <= now()",
-    )
-    .bind(a.kb)
-    .execute(&state.pool)
-    .await?;
-    sqlx::query("UPDATE mcp_approvals SET status='expired' WHERE kb_id=$1 AND status='pending' AND expires_at<=now()")
-        .bind(a.kb).execute(&state.pool).await?;
-    let row:Option<Uuid>=sqlx::query_scalar("INSERT INTO mcp_approvals(id,kb_id,user_id,token_id,tool,fingerprint,expires_at)
-        VALUES($1,$2,$3,$4,$5,$6,now()+make_interval(secs=>$7))
-        ON CONFLICT(kb_id,user_id,token_id,fingerprint) WHERE status IN ('pending','running')
-        DO UPDATE SET tool=excluded.tool WHERE mcp_approvals.status='pending' AND mcp_approvals.expires_at>now() RETURNING id")
-        .bind(Uuid::new_v4()).bind(a.kb).bind(a.user).bind(a.token).bind(name).bind(hash).bind(preview_ttl.unwrap_or(f64::from(ttl)*3600.0)).fetch_optional(&state.pool).await?;
-    Ok(row.ok_or_else(|| invalid("Запрос уже выполняется или истёк."))?)
-}
-
 struct Approval {
     state: AppState,
     a: Actor,
     auth: HeaderMap,
-    approval: Uuid,
+    ticket: forms::Ticket,
     req: Request,
     plan: Plan,
     kb_name: String,
@@ -473,7 +449,7 @@ impl Approval {
             state,
             a,
             auth,
-            approval,
+            ticket,
             req,
             plan,
             kb_name,
@@ -485,26 +461,14 @@ impl Approval {
                 .iter()
                 .position(|v| answer["choice"] == *v)
                 .ok_or(AppError::Forbidden)?,
+            Some("invalid")=>return Err(invalid("Ответ не соответствует текущему запросу. Вызовите инструмент заново для нового согласования.").into()),
             _ => return Ok(answer),
         };
         let (user, token, kb, role) = authorize(&state, &auth, a.kb).await?;
         if Actor::new(&token, a.kb, role) != Some(a) || kb.name != kb_name {
             return Err(AppError::Forbidden.into());
         }
-        let status = if choice == 0 { "declined" } else { "running" };
-        let claimed = sqlx::query(
-            "UPDATE mcp_approvals SET status=$2,decision=$3,decided_at=now(),
-            expires_at=CASE WHEN $2='running' THEN now()+interval '30 minutes' ELSE expires_at END
-            WHERE id=$1 AND status='pending' AND expires_at>now()",
-        )
-        .bind(approval)
-        .bind(status)
-        .bind(plan.choices[choice])
-        .execute(&state.pool)
-        .await?;
-        if claimed.rows_affected() != 1 {
-            return Err(invalid("Согласование уже использовано или истекло.").into());
-        }
+        let _claim = state.mcp_forms.claim(&ticket)?;
         if choice == 0 {
             if let Request::ApplyOntologyImport { preview_id } = req {
                 answer["preview_id"] = json!(preview_id);
@@ -512,8 +476,8 @@ impl Approval {
             }
             return Ok(answer);
         }
-        let result = {
-            let operation = req.execute(
+        let mut result = req
+            .execute(
                 &state,
                 a,
                 crate::auth::SessionOrToken {
@@ -523,31 +487,9 @@ impl Approval {
                 &plan,
                 choice,
                 &answer["fields"],
-            );
-            tokio::pin!(operation);
-            // After a claim, expires_at is the lease deadline. Renew it while work is live.
-            loop {
-                tokio::select! {
-                    result=&mut operation=>break result,
-                    _=tokio::time::sleep(std::time::Duration::from_secs(60))=>{
-                        let _=sqlx::query("UPDATE mcp_approvals SET expires_at=now()+interval '30 minutes'
-                            WHERE id=$1 AND status='running'").bind(approval).execute(&state.pool).await;
-                    }
-                }
-            }
-        };
-        sqlx::query("UPDATE mcp_approvals SET status=$2 WHERE id=$1 AND status='running'")
-            .bind(approval)
-            .bind(if result.as_ref().is_ok_and(|r| r.get("error").is_none()) {
-                "done"
-            } else {
-                "failed"
-            })
-            .execute(&state.pool)
+            )
             .await?;
-        answer = result?;
-        answer["applied"] = json!(answer.get("error").is_none());
-        answer["approval_id"] = json!(approval);
-        Ok(answer)
+        result["applied"] = json!(result.get("error").is_none());
+        Ok(result)
     }
 }

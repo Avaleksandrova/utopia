@@ -45,7 +45,40 @@ impl Actor {
 }
 
 #[derive(Default)]
-pub(crate) struct FormSessions(Mutex<HashMap<Uuid, Arc<Session>>>);
+pub(crate) struct FormSessions {
+    sessions: Mutex<HashMap<Uuid, Arc<Session>>>,
+    decisions: Mutex<HashMap<String, Decision>>,
+}
+
+// The interactive client resumes a cancelled call in a new transport session.
+// Keep only an opaque snapshot digest and a one-use field ID, never the payload.
+const RESUME_WINDOW: Duration = Duration::from_secs(7 * 24 * 3600);
+const MAX_DECISIONS: usize = 4096;
+
+enum Decision {
+    Waiting { id: Uuid, deadline: Instant },
+    Running,
+}
+
+pub(super) struct Ticket {
+    fingerprint: String,
+    pub id: Uuid,
+}
+
+pub(super) struct Claim<'a> {
+    registry: &'a FormSessions,
+    fingerprint: &'a str,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.registry
+            .decisions
+            .lock()
+            .unwrap()
+            .remove(self.fingerprint);
+    }
+}
 
 pub(super) struct Session {
     actor: Actor,
@@ -54,6 +87,53 @@ pub(super) struct Session {
 }
 
 impl FormSessions {
+    pub(super) fn ticket(
+        &self,
+        fingerprint: String,
+        preview_deadline: Option<Instant>,
+    ) -> ApiResult<Ticket> {
+        let mut decisions = self.decisions.lock().unwrap();
+        let now = Instant::now();
+        decisions
+            .retain(|_, entry| !matches!(entry, Decision::Waiting{deadline,..} if *deadline<=now));
+        let id = match decisions.get(&fingerprint) {
+            Some(Decision::Waiting { id, .. }) => *id,
+            Some(Decision::Running) => {
+                return Err(super::admin::invalid("Операция уже выполняется.").into())
+            }
+            None => {
+                if decisions.len() >= MAX_DECISIONS {
+                    return Err(
+                        super::admin::invalid("Слишком много незавершённых запросов.").into(),
+                    );
+                }
+                let deadline = preview_deadline.unwrap_or(now + RESUME_WINDOW);
+                if deadline <= now {
+                    return Err(super::admin::invalid("Срок предпросмотра истёк.").into());
+                }
+                let id = Uuid::new_v4();
+                decisions.insert(fingerprint.clone(), Decision::Waiting { id, deadline });
+                id
+            }
+        };
+        Ok(Ticket { fingerprint, id })
+    }
+
+    pub(super) fn claim<'a>(&'a self, ticket: &'a Ticket) -> ApiResult<Claim<'a>> {
+        let mut decisions = self.decisions.lock().unwrap();
+        match decisions.get_mut(&ticket.fingerprint) {
+            Some(entry) if matches!(&*entry,Decision::Waiting{id,deadline} if *id==ticket.id && *deadline>Instant::now()) =>
+            {
+                *entry = Decision::Running;
+                Ok(Claim {
+                    registry: self,
+                    fingerprint: &ticket.fingerprint,
+                })
+            }
+            _ => Err(super::admin::invalid("Согласование уже использовано или истекло.").into()),
+        }
+    }
+
     pub(super) fn negotiate(&self, actor: Option<Actor>, params: &Value, headers: &mut HeaderMap) {
         let Some(actor) = actor else { return };
         let Some(cap) = params
@@ -65,7 +145,7 @@ impl FormSessions {
         if !cap.is_empty() && !cap.get("form").is_some_and(Value::is_object) {
             return;
         }
-        let mut sessions = self.0.lock().unwrap();
+        let mut sessions = self.sessions.lock().unwrap();
         sessions.retain(|_, s| s.started.elapsed() < TTL);
         if sessions.len() >= 1024 {
             return;
@@ -90,7 +170,7 @@ impl FormSessions {
         else {
             return StatusCode::BAD_REQUEST;
         };
-        let mut sessions = self.0.lock().unwrap();
+        let mut sessions = self.sessions.lock().unwrap();
         if !sessions.get(&id).is_some_and(|s| Some(s.actor) == actor) {
             return StatusCode::NOT_FOUND;
         }
@@ -102,7 +182,7 @@ impl FormSessions {
 
     pub(super) fn lookup(&self, headers: &HeaderMap, actor: Option<Actor>) -> Option<Arc<Session>> {
         let id = Uuid::parse_str(headers.get(SESSION)?.to_str().ok()?).ok()?;
-        let session = self.0.lock().unwrap().get(&id)?.clone();
+        let session = self.sessions.lock().unwrap().get(&id)?.clone();
         (session.actor == actor? && session.started.elapsed() < TTL).then_some(session)
     }
 }
@@ -273,10 +353,12 @@ pub(super) async fn preview(
         json!({"tool":TOOL, "preview":true}),
     )
     .await;
+    let channel = match reserve(session, headers, id) {
+        Ok(ch) => ch,
+        Err(response) => return Ok(response),
+    };
     ask(
-        session,
-        headers,
-        id,
+        channel,
         Form {
             message,
             key,
@@ -297,17 +379,17 @@ pub(super) struct Form {
     pub choices: &'static [&'static str],
 }
 
-pub(super) fn ask<F, Fut>(
+pub(super) struct Channel {
+    id: Option<Value>,
+    pending: Pending,
+    receiver: oneshot::Receiver<Value>,
+}
+
+pub(super) fn reserve(
     session: Arc<Session>,
     headers: &HeaderMap,
     id: Option<Value>,
-    form: Form,
-    finish: F,
-) -> ApiResult<Response>
-where
-    F: FnOnce(Value) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = Value> + Send + 'static,
-{
+) -> Result<Channel, Response> {
     let accepts_sse = headers
         .get_all("accept")
         .iter()
@@ -321,8 +403,40 @@ where
                 .eq_ignore_ascii_case("text/event-stream")
         });
     if !accepts_sse {
-        return Ok(rpc_err(id, -32600, "Accept: text/event-stream required").into_response());
+        return Err(rpc_err(id, -32600, "Accept: text/event-stream required").into_response());
     }
+    let request_id = Uuid::new_v4();
+    let (sender, receiver) = oneshot::channel();
+    {
+        let mut requests = session.pending.lock().unwrap();
+        if requests.len() >= 8 {
+            return Err(StatusCode::TOO_MANY_REQUESTS.into_response());
+        }
+        requests.insert(request_id, sender);
+    }
+    let pending = Pending {
+        id: request_id,
+        session,
+    };
+
+    Ok(Channel {
+        id,
+        pending,
+        receiver,
+    })
+}
+
+pub(super) fn ask<F, Fut>(channel: Channel, form: Form, finish: F) -> ApiResult<Response>
+where
+    F: FnOnce(Value) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Value> + Send + 'static,
+{
+    let Channel {
+        id,
+        pending,
+        receiver,
+    } = channel;
+    let request_id = pending.id;
     let Form {
         message,
         key,
@@ -334,19 +448,6 @@ where
         key.clone(),
         json!({"title":"Ваш выбор","type":"string","enum":choices}),
     );
-    let request_id = Uuid::new_v4();
-    let (sender, receiver) = oneshot::channel();
-    {
-        let mut requests = session.pending.lock().unwrap();
-        if requests.len() >= 8 {
-            return Ok(StatusCode::TOO_MANY_REQUESTS.into_response());
-        }
-        requests.insert(request_id, sender);
-    }
-    let pending = Pending {
-        id: request_id,
-        session,
-    };
     let request = json!({
         "jsonrpc": "2.0", "id": request_id, "method": "elicitation/create",
         "params": {

@@ -3929,6 +3929,28 @@ fn event(bytes: &[u8]) -> Value {
     serde_json::from_str(data).unwrap()
 }
 
+#[test]
+fn decision_keys_expire_and_do_not_survive_server_restart() {
+    let forms = FormSessions::default();
+    let ticket = || forms.ticket("snapshot".into(), None);
+    assert!(forms
+        .ticket("expired".into(), Some(std::time::Instant::now()))
+        .is_err());
+    let first = ticket().ok().unwrap();
+    let resumed = ticket().ok().unwrap();
+    assert_eq!(first.id, resumed.id);
+    let restarted = FormSessions::default();
+    assert!(restarted.claim(&first).is_err());
+    let claim = forms.claim(&first).ok().unwrap();
+    assert!(forms.claim(&resumed).is_err());
+    assert!(ticket().is_err());
+    drop(claim);
+    let fresh = ticket().ok().unwrap();
+    assert_ne!(first.id, fresh.id);
+    assert!(forms.claim(&first).is_err());
+    assert!(forms.claim(&fresh).is_ok());
+}
+
 #[tokio::test]
 async fn admin_file_tools_are_scoped_and_import_once_after_replay() -> anyhow::Result<()> {
     use futures_util::StreamExt;
@@ -4032,33 +4054,39 @@ async fn admin_file_tools_are_scoped_and_import_once_after_replay() -> anyhow::R
     let check = call("run_consistency_check", json!({}));
     let refused = choose(&f, &h, check, 0).await?;
     assert_eq!(refused["result"]["structuredContent"]["applied"], false);
-    let expired = call("create_folder", json!({"name":"Expired"}));
-    let mut stream = post(&f, &h, expired).await.into_body().into_data_stream();
+    // Two transport calls can have outstanding forms for the same paused operation.
+    let duplicate = call("create_folder", json!({"name":"One decision"}));
+    let mut stream = post(&f, &h, duplicate.clone())
+        .await
+        .into_body()
+        .into_data_stream();
     let form = event(&stream.next().await.unwrap()?);
     let schema = &form["params"]["requestedSchema"];
     let key = schema["required"][0].as_str().unwrap();
-    sqlx::query("UPDATE mcp_approvals SET expires_at=now() WHERE kb_id=$1 AND status='pending'")
-        .bind(f.kb)
-        .execute(pool)
-        .await?;
-    let reply = json!({"jsonrpc":"2.0","id":form["id"],"result":{"action":"accept","content":{(key):schema["properties"][key]["enum"][1]}}});
+    let accepted = choose(&f, &h, duplicate.clone(), 1).await?;
+    assert_eq!(accepted["result"]["structuredContent"]["created"], true);
+    let answer = json!({"action":"accept","content":{(key):schema["properties"][key]["enum"][1]}});
+    let reply = json!({"jsonrpc":"2.0","id":form["id"],"result":answer});
     assert_eq!(post(&f, &h, reply).await.status(), StatusCode::ACCEPTED);
     assert_eq!(
         event(&stream.next().await.unwrap()?)["result"]["isError"],
         true
     );
+
+    // Repeating a completed request needs a new human answer.
+    let mut retry = post(&f, &h, duplicate).await.into_body().into_data_stream();
+    let fresh = event(&retry.next().await.unwrap()?);
+    assert_ne!(fresh["params"]["requestedSchema"]["required"][0], key);
+    let replay = json!({"jsonrpc":"2.0","id":fresh["id"],"result":answer});
+    assert_eq!(post(&f, &h, replay).await.status(), StatusCode::ACCEPTED);
+    assert_eq!(
+        event(&retry.next().await.unwrap()?)["result"]["isError"],
+        true
+    );
     let history = body(post(&f, &h, call("get_review_history", json!({}))).await).await?;
-    assert_eq!(
-        history["result"]["structuredContent"]["approvals"][0]["status"], "expired",
-        "{history}"
-    );
-    sqlx::query("UPDATE mcp_approvals SET status='running',decided_at=now() WHERE kb_id=$1 AND status='pending'")
-        .bind(f.kb).execute(pool).await?;
-    let interrupted = body(post(&f, &h, call("get_review_history", json!({}))).await).await?;
-    assert_eq!(
-        interrupted["result"]["structuredContent"]["approvals"][0]["status"],
-        "unknown"
-    );
+    let history = &history["result"]["structuredContent"];
+    assert!(history["events"].is_array(), "{history}");
+    assert!(history.get("approvals").is_none());
     let other_doc = call("reprocess_document", json!({"document_id":Uuid::now_v7()}));
     assert_eq!(
         body(post(&f, &h, other_doc).await).await?["result"]["isError"],

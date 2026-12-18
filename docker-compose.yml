@@ -66,7 +66,6 @@ services:
       UTOPIA_JWT_SECRET:
       UTOPIA_SECRET_KEY:
       UTOPIA_MCP_FILE_ORIGINS:
-      UTOPIA_MCP_APPROVAL_TTL_HOURS:
       UTOPIA_WEB_DIST: /app/web-dist
       UTOPIA_DATA_DIR: /app/data
       # 连接池上限。缺省 32，与 worker 并发的缺省对齐；池子小于并发时症状是

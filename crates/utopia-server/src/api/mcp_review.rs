@@ -74,8 +74,10 @@ pub(super) async fn history(
     if !(1..=100).contains(&per) || page < 1 {
         return Err(invalid("Некорректная страница.").into());
     }
-    let offset = (page - 1).checked_mul(per).ok_or(AppError::NotFound)?;
-    let mut result = routes::history(
+    if (page - 1).checked_mul(per).is_none() {
+        return Err(invalid("Некорректная страница.").into());
+    }
+    Ok(routes::history(
         State(state.clone()),
         user,
         Path(a.kb),
@@ -85,22 +87,7 @@ pub(super) async fn history(
         }),
     )
     .await?
-    .0;
-    let approvals: Vec<Value> = sqlx::query_scalar(
-        "SELECT jsonb_build_object('id',id,'tool',tool,'user_id',user_id,'created_at',created_at,
-        'expires_at',expires_at,'decided_at',decided_at,'decision',decision,'status',
-        CASE WHEN status='pending' AND expires_at<=now() THEN 'expired'
-        WHEN status='running' AND expires_at<=now() THEN 'unknown'
-        WHEN status='expired' AND decided_at IS NOT NULL THEN 'unknown' ELSE status END)
-        FROM mcp_approvals WHERE kb_id=$1 ORDER BY created_at DESC,id DESC LIMIT $2 OFFSET $3",
-    )
-    .bind(a.kb)
-    .bind(per)
-    .bind(offset)
-    .fetch_all(&state.pool)
-    .await?;
-    result["approvals"] = json!(approvals);
-    Ok(result)
+    .0)
 }
 
 fn key(row: &Value) -> &Value {
