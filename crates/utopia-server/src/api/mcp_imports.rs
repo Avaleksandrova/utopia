@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use utopia_core::{AppError, AppResult};
 use uuid::Uuid;
 
-const TTL: Duration = Duration::from_secs(900);
+const TTL: Duration = Duration::from_secs(3600);
 const CHOICES: [&str; 2] = ["Отменить", "Импортировать"];
 
 struct File {
