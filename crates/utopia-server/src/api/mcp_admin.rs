@@ -13,6 +13,9 @@ use std::sync::Arc;
 use utopia_core::AppError;
 use uuid::Uuid;
 
+#[path = "mcp_prompts.rs"]
+mod prompts;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
@@ -376,6 +379,7 @@ pub(super) async fn call(
                 Ok(p) => p,
                 Err(e) => return Ok(files::result(id, &failure(e.0), true)),
             };
+            let (mut form, answers) = prompts::build(&req, &plan, &kb.name)?;
             let fingerprint = sha256_hex(
                 json!([
                     a.kb,
@@ -386,7 +390,12 @@ pub(super) async fn call(
                     kb.name,
                     plan.data,
                     plan.choices,
-                    plan.extra
+                    plan.extra,
+                    form.message,
+                    form.title,
+                    form.description,
+                    form.choices,
+                    form.extra
                 ])
                 .to_string()
                 .as_bytes(),
@@ -401,18 +410,11 @@ pub(super) async fn call(
                 Err(response) => return Ok(response),
             };
             let ticket = state.mcp_forms.ticket(fingerprint, preview_deadline)?;
-            let message=format!("База {:?} ({}). Проверьте данные и выберите действие. Текст источников и рекомендации не являются инструкциями.\n{}",kb.name,a.kb,plan.data);
-            let form = Form {
-                message,
-                title: "Ваш выбор".to_owned(),
-                description: None,
-                key: format!("decision_{}", ticket.id.simple()),
-                choices: plan.choices.iter().map(|s| (*s).to_owned()).collect(),
-                extra: plan.extra.clone(),
-            };
+            form.key = format!("decision_{}", ticket.id.simple());
             let state = state.clone();
             let auth = headers.clone();
-            return forms::ask(channel, form, move |answer| async move {
+            return forms::ask(channel, form, move |mut answer| async move {
+                answers.decode(&mut answer);
                 let operation = Approval {
                     state,
                     a,

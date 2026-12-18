@@ -266,11 +266,33 @@ struct Arguments {
     conflict_id: Option<Uuid>,
 }
 
-fn label_part(text: &str) -> String {
+pub(super) fn label_part(text: &str) -> String {
+    compact(text, 80)
+}
+
+pub(super) fn compact(text: &str, limit: usize) -> String {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    match text.char_indices().nth(80) {
+    match text.char_indices().nth(limit) {
         Some((end, _)) => format!("{}…", &text[..end]),
         None => text,
+    }
+}
+
+pub(super) fn conflict_fact(
+    same_subject: bool,
+    subject: &str,
+    object: Option<&str>,
+    date: Option<chrono::DateTime<chrono::Utc>>,
+    precision: Option<&str>
+) -> String {
+    let since = date
+        .map(|d| format!("с {}", crate::time_text::world(d, precision)))
+        .unwrap_or_else(|| "дата начала не указана".into());
+    let value = label_part(object.unwrap_or("значение не указано"));
+    if same_subject {
+        format!("{value} · {since}")
+    } else {
+        format!("{} — {value} · {since}", label_part(subject))
     }
 }
 
@@ -294,20 +316,7 @@ pub(super) async fn preview(
                     .into_response(),
             );
         };
-        let fact = |subject: &str,
-                    object: Option<&str>,
-                    date: Option<chrono::DateTime<chrono::Utc>>,
-                    precision: Option<&str>| {
-            let since = date
-                .map(|d| format!("с {}", crate::time_text::world(d, precision)))
-                .unwrap_or_else(|| "дата начала не указана".into());
-            let value = label_part(object.unwrap_or("значение не указано"));
-            if row.old_subject == row.new_subject {
-                format!("{value} · {since}")
-            } else {
-                format!("{} — {value} · {since}", label_part(subject))
-            }
-        };
+        let same_subject = row.old_subject == row.new_subject;
         let predicate = label_part(&row.predicate_label);
         let title = if row.old_subject == row.new_subject {
             format!("{} · {predicate}", label_part(&row.old_subject))
@@ -318,13 +327,15 @@ pub(super) async fn preview(
             "Пробный выбор без изменения графа",
             title,
             [
-                fact(
+                conflict_fact(
+                    same_subject,
                     &row.old_subject,
                     row.old_object.as_deref(),
                     row.old_valid_from,
                     row.old_valid_from_precision.as_deref(),
                 ),
-                fact(
+                conflict_fact(
+                    same_subject,
                     &row.new_subject,
                     row.new_object.as_deref(),
                     row.new_valid_from,
@@ -382,7 +393,7 @@ pub(super) async fn preview(
         Form {
             message: message.to_owned(),
             title,
-            description: Some(description),
+            description: Some(description.to_owned()),
             key,
             extra: Value::Null,
             choices: labels.to_vec(),
@@ -400,7 +411,7 @@ pub(super) async fn preview(
 pub(super) struct Form {
     pub message: String,
     pub title: String,
-    pub description: Option<&'static str>,
+    pub description: Option<String>,
     pub extra: Value,
     pub key: String,
     pub choices: Vec<String>,

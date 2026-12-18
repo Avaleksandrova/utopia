@@ -255,7 +255,7 @@ pub(super) async fn item(
     for fact in ids {
         let quotes: Vec<Value> = sqlx::query_scalar(
             "SELECT jsonb_build_object('fact_id',e.fact_id,'chunk_id',e.chunk_id,
-            'document_id',d.id,'version',e.doc_version,'quote',left(e.quote,800))
+            'document_id',d.id,'filename',d.filename,'version',e.doc_version,'quote',left(e.quote,800))
             FROM fact_evidence e JOIN documents d ON d.id=e.document_id
             WHERE e.fact_id=$1 AND d.kb_id=$2 AND d.deleted_at IS NULL AND d.purged_at IS NULL
             ORDER BY e.chunk_id,e.quote LIMIT 3",

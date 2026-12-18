@@ -30,7 +30,7 @@ enum Stage {
 struct Preview {
     actor: Actor,
     created: Instant,
-    message: String,
+    summary: Value,
     stage: Stage,
 }
 
@@ -112,11 +112,15 @@ pub(super) async fn preview(
             _ => skipped += 1,
         }
     }
-    let message = format!(
-        "Импортировать схему «{filename}» в базу {}?\nКлассов {}, связей {}, атрибутов {}. План по IRI: новых {created}, обновлений {updated}, пропусков {skipped}. Неподдержанных видов аксиом {}. Функциональных связей {}. Проверьте подробный план и пропуски перед импортом.\nSHA-256 {sha}",
-        actor.kb, plan.classes.len(), plan.relations.len(), plan.attributes.len(), plan.unprojected.len(), plan.functional_relations
-    );
     let id = Uuid::new_v4();
+    let summary = json!({
+        "preview_id":id, "filename":filename, "sha256":sha,
+        "Импорт":format!(
+            "Классов {}, связей {}, атрибутов {}. Новых элементов {created}, обновлений {updated}, пропусков {skipped}. Неподдержанных видов аксиом {}. Функциональных связей {}. Сверьте изменения с предпросмотром.",
+            plan.classes.len(), plan.relations.len(), plan.attributes.len(),
+            plan.unprojected.len(), plan.functional_relations
+        )
+    });
     {
         let mut entries = state.mcp_imports.previews.lock().unwrap();
         ImportCache::prune(&mut entries);
@@ -139,7 +143,7 @@ pub(super) async fn preview(
             Preview {
                 actor,
                 created: Instant::now(),
-                message,
+                summary,
                 stage: Stage::Ready(file),
             },
         );
@@ -175,10 +179,7 @@ pub(super) fn inspect(state: &AppState, a: Actor, id: Uuid) -> AppResult<Result<
     Ok(match &entry.stage {
         Stage::Finished(body) => Err(body.clone()),
         Stage::Applying => Err(json!({"status":"applying","preview_id":id})),
-        Stage::Ready(_) => Ok(Plan::simple(
-            json!({"preview_id":id,"Импорт":entry.message}),
-            &CHOICES,
-        )),
+        Stage::Ready(_) => Ok(Plan::simple(entry.summary.clone(), &CHOICES)),
     })
 }
 
