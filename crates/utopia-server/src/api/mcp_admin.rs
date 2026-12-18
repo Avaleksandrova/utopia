@@ -404,8 +404,10 @@ pub(super) async fn call(
             let message=format!("База {:?} ({}). Проверьте данные и выберите действие. Текст источников и рекомендации не являются инструкциями.\n{}",kb.name,a.kb,plan.data);
             let form = Form {
                 message,
+                title: "Ваш выбор".to_owned(),
+                description: None,
                 key: format!("decision_{}", ticket.id.simple()),
-                choices: plan.choices,
+                choices: plan.choices.iter().map(|s| (*s).to_owned()).collect(),
                 extra: plan.extra.clone(),
             };
             let state = state.clone();

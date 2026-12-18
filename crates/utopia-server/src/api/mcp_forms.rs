@@ -230,13 +230,13 @@ pub(super) fn receive(session: Option<Arc<Session>>, req: &Value) -> Response {
     StatusCode::ACCEPTED.into_response()
 }
 
-fn outcome(result: &Value, key: &str, choices: &[&str], extra: &Value) -> Value {
+fn outcome(result: &Value, key: &str, choices: &[String], extra: &Value) -> Value {
     match result["action"].as_str() {
         Some(action @ ("decline" | "cancel")) => json!({"action":action}),
         Some("accept") => {
             if let Some(fields) = result["content"].as_object() {
                 if let Some(choice) = fields.get(key).and_then(Value::as_str) {
-                    if choices.contains(&choice)
+                    if choices.iter().any(|label| label == choice)
                         && fields.iter().all(|(k, v)| {
                             k == key
                                 || (extra.get(k).is_some()
@@ -266,6 +266,14 @@ struct Arguments {
     conflict_id: Option<Uuid>,
 }
 
+fn label_part(text: &str) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match text.char_indices().nth(80) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
+    }
+}
+
 pub(super) async fn preview(
     state: &AppState,
     session: Arc<Session>,
@@ -277,7 +285,7 @@ pub(super) async fn preview(
         return Ok(rpc_err(id, -32602, "Expected optional conflict_id only").into_response());
     };
     let actor = session.actor;
-    let (label, facts, snapshot) = if let Some(conflict) = args.conflict_id {
+    let (message, title, facts, snapshot) = if let Some(conflict) = args.conflict_id {
         let Some(row) =
             utopia_store::temporal::open_conflict(&state.pool, actor.kb, conflict).await?
         else {
@@ -291,17 +299,24 @@ pub(super) async fn preview(
                     date: Option<chrono::DateTime<chrono::Utc>>,
                     precision: Option<&str>| {
             let since = date
-                .map(|d| d.to_rfc3339())
-                .unwrap_or_else(|| "не указана".into());
-            format!(
-                "{subject} — {} — {}. Дата начала: {since} ({})",
-                row.predicate_label,
-                object.unwrap_or("∅"),
-                precision.unwrap_or("без точности")
-            )
+                .map(|d| format!("с {}", crate::time_text::world(d, precision)))
+                .unwrap_or_else(|| "дата начала не указана".into());
+            let value = label_part(object.unwrap_or("значение не указано"));
+            if row.old_subject == row.new_subject {
+                format!("{value} · {since}")
+            } else {
+                format!("{} — {value} · {since}", label_part(subject))
+            }
+        };
+        let predicate = label_part(&row.predicate_label);
+        let title = if row.old_subject == row.new_subject {
+            format!("{} · {predicate}", label_part(&row.old_subject))
+        } else {
+            predicate
         };
         (
-            format!("Конфликт {conflict}"),
+            "Пробный выбор без изменения графа",
+            title,
             [
                 fact(
                     &row.old_subject,
@@ -320,16 +335,19 @@ pub(super) async fn preview(
         )
     } else {
         (
-            "Учебный пример".into(),
-            [
-                "Компания А — директор — Иванов".into(),
-                "Компания А — директор — Петров".into(),
-            ],
+            "Учебный пример без изменения графа",
+            "Кто директор компании А?".to_owned(),
+            ["Иванов".to_owned(), "Петров".to_owned()],
             Value::Null,
         )
     };
 
-    let message = format!("{label}. Какой факт вы бы выбрали? Это проверка формы. Граф и очередь не изменятся.\n1. {}\n2. {}", facts[0], facts[1]);
+    let labels = [
+        format!("{} — {}", CHOICES[0], facts[0]),
+        format!("{} — {}", CHOICES[1], facts[1]),
+        CHOICES[2].to_owned(),
+    ];
+    let description = "Выберите факт или отложите решение. Очередь останется без изменений.";
     // Keep the field key across retries but issue a fresh JSON-RPC ID.
     let digest = Sha256::digest(
         json!([
@@ -338,7 +356,9 @@ pub(super) async fn preview(
             actor.token,
             snapshot,
             message,
-            CHOICES
+            title,
+            description,
+            labels
         ])
         .to_string(),
     );
@@ -360,12 +380,17 @@ pub(super) async fn preview(
     ask(
         channel,
         Form {
-            message,
+            message: message.to_owned(),
+            title,
+            description: Some(description),
             key,
             extra: Value::Null,
-            choices: &CHOICES,
+            choices: labels.to_vec(),
         },
         move |mut result| async move {
+            if let Some(index) = labels.iter().position(|label| result["choice"] == *label) {
+                result["choice"] = json!(CHOICES[index]);
+            }
             result["conflict_id"] = json!(args.conflict_id);
             result
         },
@@ -374,9 +399,11 @@ pub(super) async fn preview(
 
 pub(super) struct Form {
     pub message: String,
+    pub title: String,
+    pub description: Option<&'static str>,
     pub extra: Value,
     pub key: String,
-    pub choices: &'static [&'static str],
+    pub choices: Vec<String>,
 }
 
 pub(super) struct Channel {
@@ -439,15 +466,18 @@ where
     let request_id = pending.id;
     let Form {
         message,
+        title,
+        description,
         key,
         choices,
         extra,
     } = form;
     let mut properties = extra.clone().as_object().cloned().unwrap_or_default();
-    properties.insert(
-        key.clone(),
-        json!({"title":"Ваш выбор","type":"string","enum":choices}),
-    );
+    let mut field = json!({"title":title,"type":"string","enum":choices});
+    if let Some(description) = description {
+        field["description"] = json!(description);
+    }
+    properties.insert(key.clone(), field);
     let request = json!({
         "jsonrpc": "2.0", "id": request_id, "method": "elicitation/create",
         "params": {
@@ -461,7 +491,7 @@ where
     let stream = async_stream::stream! {
         yield sse(request);
         let mut result = match tokio::time::timeout(Duration::from_secs(90), receiver).await {
-            Ok(Ok(reply)) => outcome(&reply, &key, choices, &extra),
+            Ok(Ok(reply)) => outcome(&reply, &key, &choices, &extra),
             _ => json!({"action":"timeout"})
         };
         drop(pending);

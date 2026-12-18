@@ -4317,24 +4317,41 @@ async fn conflict_form_replays_without_resolving_or_accepting_a_direct_choice() 
     let rejected = post(&f, &h, call.clone()).await;
     assert!(rejected.headers()["content-type"] == "application/json");
     let mut first = None;
-    for action in ["cancel", "decline", "accept"] {
+    for (action, index) in [
+        ("cancel", 0),
+        ("decline", 0),
+        ("accept", 0),
+        ("accept", 1),
+        ("accept", 2),
+    ] {
         let start = post(&f, &h, init.clone()).await;
         h.insert("mcp-session-id", start.headers()["mcp-session-id"].clone());
         let response = post(&f, &h, call.clone()).await;
         let mut stream = response.into_body().into_data_stream();
         let request = event(&stream.next().await.unwrap()?);
         assert_eq!(request["method"], "elicitation/create");
-        assert!(request["params"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("Alice"));
+        assert_eq!(
+            request["params"]["message"],
+            "Пробный выбор без изменения графа"
+        );
         assert_eq!(
             &request["params"],
             first.get_or_insert(request["params"].clone())
         );
         let schema = &request["params"]["requestedSchema"];
         let key = schema["required"][0].as_str().unwrap();
-        let choice = &schema["properties"][key]["enum"][1];
+        let field = &schema["properties"][key];
+        assert_eq!(field["title"], "Alice · works for");
+        assert!(field["description"].as_str().unwrap().contains("Очередь"));
+        assert_eq!(
+            field["enum"],
+            json!([
+                "Первый факт — Acme · с 2026-01-01",
+                "Второй факт — Acme · с 2026-02-01",
+                "Отложить"
+            ])
+        );
+        let choice = &field["enum"][index];
         let mut result = json!({"action":action});
         if action == "accept" {
             result["content"] = json!({(key):choice});
@@ -4357,7 +4374,10 @@ async fn conflict_form_replays_without_resolving_or_accepting_a_direct_choice() 
         assert_eq!(body["applied"], false);
         assert_eq!(body["action"], action);
         if action == "accept" {
-            assert_eq!(body["choice"], *choice);
+            assert_eq!(
+                body["choice"],
+                ["Первый факт", "Второй факт", "Отложить"][index]
+            );
         }
         assert!(stream.next().await.is_none());
     }
@@ -4386,6 +4406,13 @@ async fn conflict_form_replays_without_resolving_or_accepting_a_direct_choice() 
         .as_str()
         .unwrap()
         .contains("Учебный пример"));
+    let schema = &form["params"]["requestedSchema"];
+    let field = &schema["properties"][schema["required"][0].as_str().unwrap()];
+    assert_eq!(field["title"], "Кто директор компании А?");
+    assert_eq!(
+        field["enum"],
+        json!(["Первый факт — Иванов", "Второй факт — Петров", "Отложить"])
+    );
     assert_eq!(
         close_session(State(f.state.clone()), Path(f.kb), h.clone())
             .await
